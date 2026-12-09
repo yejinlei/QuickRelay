@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuickRelay 在线测试 Demo</title>
+<style>
+  :root { --bg:#070d1a; --card:#162033; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --border:#1e293b; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,sans-serif; }
+  body { background:var(--bg); color:var(--text); padding:24px; max-width:960px; margin:0 auto; line-height:1.6; }
+  nav { display:flex; justify-content:space-between; align-items:center; padding-bottom:16px; margin-bottom:24px; border-bottom:1px solid var(--border); }
+  nav a { color:var(--muted); text-decoration:none; margin-left:18px; font-size:14px; }
+  nav a:hover, nav a.active { color:var(--accent); font-weight:600; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; margin-bottom:18px; }
+  h1 { font-size:26px; margin-bottom:6px; }
+  h2 { font-size:16px; color:var(--accent); margin-bottom:12px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  input { background:#070d1a; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px 10px; font-size:13px; flex:1; min-width:180px; }
+  button { background:var(--accent); color:#061224; border:none; border-radius:6px; padding:8px 16px; font-weight:700; cursor:pointer; font-size:13px; }
+  pre { background:#020617; border:1px solid var(--border); border-radius:8px; padding:12px; font-size:12px; color:#cbd5e1; max-height:260px; overflow:auto; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
+  <div>
+    <a href="index.html">主页</a>
+    <a class="active" href="demo.html">测试 Demo</a>
+    <a href="user-manual.html">用户手册</a>
+    <a href="architecture-manual.html">架构手册</a>
+  </div>
+</nav>
+
+<h1>QuickRelay STUN/TURN 在线测试 Demo</h1>
+<p style="color:var(--muted);margin-bottom:20px;">直接通过浏览器 WebRTC <code>RTCPeerConnection</code> 探测 QuickRelay 的 STUN (<code>srflx</code>) 与 TURN (<code>relay</code>) 候选收集耗时，并支持快速连接本机 <code>/admin</code> 控制台。</p>
+
+<div class="card">
+  <h2>1. 浏览器 WebRTC STUN / TURN 穿透实测</h2>
+  <div class="row">
+    <input id="iceUrl" value="stun:127.0.0.1:3478" placeholder="stun:host:3478 或 turn:host:3478?transport=udp">
+    <input id="turnUser" placeholder="TURN 用户名 (可选)">
+    <input id="turnCred" type="password" placeholder="TURN 凭证 (可选)">
+    <button onclick="runGather()">开始探测</button>
+  </div>
+  <pre id="gatherOut">点击「开始探测」发起真实 ICE 候选收集...</pre>
+</div>
+
+<div class="card">
+  <h2>2. 本机控制面快速入口（/admin &amp; /readyz）</h2>
+  <div class="row">
+    <input id="adminBase" value="http://127.0.0.1:9090" placeholder="QuickRelay 控制面地址">
+    <button onclick="window.open(document.getElementById('adminBase').value + '/admin','_blank')">打开 /admin 管理与压测台</button>
+  </div>
+  <p style="font-size:13px;color:var(--muted);">本地启动命令：<code>./target/release/quickrelay --config config.example.toml</code></p>
+</div>
+
+<script>
+async function runGather() {
+  const out = document.getElementById('gatherOut');
+  const url = document.getElementById('iceUrl').value.trim();
+  const username = document.getElementById('turnUser').value.trim();
+  const credential = document.getElementById('turnCred').value.trim();
+  const iceServer = username ? { urls: [url], username, credential } : { urls: [url] };
+  out.textContent = '正在收集 ICE 候选 (' + url + ')...\n';
+  const t0 = performance.now();
+  const pc = new RTCPeerConnection({ iceServers: [iceServer] });
+  pc.createDataChannel('probe');
+  let count = 0;
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      count++;
+      const ms = (performance.now() - t0).toFixed(1);
+      out.textContent += `[+${ms} ms] #${count} ${e.candidate.type || ''} ${e.candidate.candidate}\n`;
+    } else {
+      const ms = (performance.now() - t0).toFixed(1);
+      out.textContent += `\n完成！共收集 ${count} 条候选，总耗时 ${ms} ms。`;
+      pc.close();
+    }
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+}
+</script>
+</body>
+</html>
