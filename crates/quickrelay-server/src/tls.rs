@@ -3,10 +3,43 @@
 //! - RFC 8326 (TLS over TCP): TURN over TCP + TLS
 //! - RFC 6061 (obsoleted by RFC 9263): receive-compat detection without crashing
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
+
+/// Lock-free-friendly atomic/RwLock holder for hot-reloading TLS certificates
+/// without dropping existing TURN-over-TLS sessions.
+pub struct TlsReloader {
+    current: RwLock<Arc<ServerConfig>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl TlsReloader {
+    pub fn new(initial: Arc<ServerConfig>) -> Self {
+        Self {
+            current: RwLock::new(initial),
+            generation: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Snapshot the active `ServerConfig` for a new incoming TLS handshake.
+    pub fn current(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.current.read().unwrap())
+    }
+
+    /// Atomically swap in a new `ServerConfig` (e.g. on SIGHUP or cert renewal).
+    pub fn reload(&self, next: Arc<ServerConfig>) -> u64 {
+        *self.current.write().unwrap() = next;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 /// Minimum TLS protocol version allowed by `--tls-min-version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

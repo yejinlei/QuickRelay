@@ -121,6 +121,8 @@ pub trait ReplyQueue {
     }
 }
 
+/// Batch UDP send/recv abstraction (`recvmmsg`/`sendmmsg` ready).
+pub mod batch;
 /// Socket lifecycle, token space and the per-connection buffers of one worker.
 pub mod connmgr;
 /// Transport errors.

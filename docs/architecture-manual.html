@@ -74,6 +74,7 @@
     <li><strong>Relay Socket 复用池</strong>：释放 Allocation 时将已绑定的 Relay Socket 归还至空闲池（上限 512），消除高频 Allocate 时的系统调用抖动，使 Allocate UDP P99 从 1165 µs 降至 <strong>821 µs</strong>。</li>
     <li><strong>ChannelData 零每包堆分配</strong>：在 worker 栈上复用 64 KB 收发缓冲区，<code>0x4000..=0x7FFF</code> 帧直接原地切片转发。</li>
     <li><strong>非 O(N) 超时回收</strong>：采用 <code>BinaryHeap&lt;Reverse&lt;ExpiryEntry&gt;&gt;</code> 懒删除最小堆，5,000 allocation 内存占用远低于 16 MB 预算。</li>
+    <li><strong>批量收发与 TLS 热重载</strong>：<code>quickrelay-transport::batch</code> 抽象批量 UDP 收发（Linux 就绪 <code>recvmmsg</code>/<code>sendmmsg</code>），<code>TlsReloader</code> 支持无损热切换证书。</li>
   </ul>
 
   <h2>4. Share-Nothing 多实例横向扩展</h2>
