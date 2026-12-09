@@ -115,6 +115,10 @@ struct Cli {
     #[arg(long, value_name = "SECONDS")]
     shutdown_after: Option<u64>,
 
+    /// Optional TOML configuration file (enables full TURN + /admin + /metrics + REST mode).
+    #[arg(long, value_name = "PATH")]
+    config: Option<String>,
+
     /// Always watch stdin for a stop request, even when stdin is not a
     /// terminal. Off by default: a scheduler that leaves stdin closed would
     /// otherwise stop the server the moment it starts.
@@ -262,6 +266,13 @@ fn main() -> Result<(), String> {
         .with_target(false)
         .init();
 
+    // Unified production mode when `--config <PATH>` is provided:
+    // loads QuickRelayConfig, starts TurnEngine + tokio/axum control plane (/admin, /metrics, /readyz, /api/v1/*),
+    // and handles OS Ctrl+C with graceful drain.
+    if let Some(config_path) = &cli.config {
+        return run_configured_mode(config_path, cli.shutdown_after);
+    }
+
     let mut running = Vec::new();
     for index in 0..cli.workers {
         let listening = listeners[index % listeners.len()];
@@ -320,5 +331,118 @@ fn main() -> Result<(), String> {
         let _ = stdin.join();
     }
     tracing::info!("quickrelay stopped");
+    Ok(())
+}
+
+/// Unified production startup mode driven by `--config <PATH>`.
+fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result<(), String> {
+    use quickrelay_auth::{AuthConfig, StaticCredentialStore};
+    use quickrelay_config::{QuickRelayConfig, RuntimeConfigStore};
+    use quickrelay_core::ShardConfig;
+    use quickrelay_metrics::{build_router, ControlPlaneState, MetricsRegistry};
+    use quickrelay_server::turn_engine::TurnEngine;
+
+    let raw = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("failed to read config '{config_path}': {e}"))?;
+    let cfg = QuickRelayConfig::from_toml_str(&raw)?;
+
+    let auth = Arc::new(StaticCredentialStore::new(AuthConfig {
+        realm: cfg.auth.realm.clone(),
+        instance_id: cfg.server.instance_id.clone(),
+        auth_namespace: cfg.auth.auth_namespace.clone(),
+        nonce_ttl_secs: cfg.auth.nonce_ttl_secs,
+        ephemeral_secret: cfg.auth.static_auth_secret.as_ref().map(|s| s.as_bytes().to_vec()),
+        ..AuthConfig::default()
+    }));
+    for entry in &cfg.auth.users {
+        if let Some((u, p)) = entry.split_once(':') {
+            auth.add_static_user(u, p);
+        }
+    }
+
+    let listen_ip = cfg.server.listening_ip[0];
+    let listen_addr = SocketAddr::new(listen_ip, cfg.server.listening_port);
+    let shard_cfg = ShardConfig {
+        relay_ip: cfg.turn.relay_ip,
+        relay_port_min: cfg.turn.min_port,
+        relay_port_max: cfg.turn.max_port,
+        max_allocations: cfg.turn.max_allocations,
+        max_allocations_per_user: cfg.turn.max_allocations_per_user,
+        max_bps_per_alloc: cfg.turn.max_bps,
+        alternate_server: cfg.turn.alternate_server,
+    };
+
+    let (mut engine, control) =
+        TurnEngine::bind(listen_addr, shard_cfg, auth).map_err(|e| e.to_string())?;
+    let bound_addr = engine.local_addr();
+    let worker_handle = thread::Builder::new()
+        .name("quickrelay-turn-0".into())
+        .spawn(move || {
+            if let Err(e) = engine.run() {
+                tracing::error!("turn worker exited with error: {e}");
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    let metrics_reg = Arc::new(MetricsRegistry::new(cfg.turn.max_allocations as u64));
+    let runtime_store = Arc::new(RuntimeConfigStore::from_config(&cfg));
+    let cp_state = ControlPlaneState::new(
+        cfg.server.instance_id.clone(),
+        Arc::clone(&metrics_reg),
+        runtime_store,
+        cfg.rest.clone(),
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build control-plane runtime: {e}"))?;
+
+    rt.block_on(async {
+        let app = build_router(cp_state);
+        let cp_addr = if cfg.rest.enabled {
+            cfg.rest.bind_addr
+        } else {
+            cfg.metrics.bind_addr
+        };
+        let listener = tokio::net::TcpListener::bind(cp_addr)
+            .await
+            .map_err(|e| format!("failed to bind control plane on {cp_addr}: {e}"))?;
+
+        tracing::info!(
+            instance_id = %cfg.server.instance_id,
+            turn_udp = %bound_addr,
+            control_http = %cp_addr,
+            admin_ui = %format!("http://{cp_addr}/admin"),
+            "quickrelay unified mode is up"
+        );
+
+        let serve = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        if let Some(secs) = shutdown_after {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+
+        // Graceful drain: flip /readyz to 503 and redirect new Allocate via 300 Try Alternate
+        tracing::info!("entering graceful drain before shutdown");
+        metrics_reg.draining.store(true, std::sync::atomic::Ordering::Relaxed);
+        control.set_draining(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        control.stop();
+        serve.abort();
+        Ok::<(), String>(())
+    })?;
+
+    let _ = worker_handle.join();
+    tracing::info!("quickrelay unified mode stopped cleanly");
     Ok(())
 }

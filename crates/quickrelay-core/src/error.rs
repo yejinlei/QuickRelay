@@ -1,0 +1,65 @@
+//! RFC 8656 / 8489 TURN state machine error codes.
+
+use std::fmt;
+use std::net::SocketAddr;
+
+/// Errors returned by [`crate::AllocShard`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnError {
+    /// 300 Try Alternate (multi-instance overload or graceful drain redirect).
+    TryAlternate(SocketAddr),
+    /// 400 Bad Request (invalid channel number, conflicting binding, etc.).
+    BadRequest(&'static str),
+    /// 403 Forbidden (permission denied or policy violation).
+    Forbidden(&'static str),
+    /// 437 Allocation Mismatch (allocation already exists or does not exist).
+    AllocationMismatch(&'static str),
+    /// 441 Wrong Credentials (username does not match allocation owner).
+    WrongCredentials,
+    /// 442 Unsupported Transport Protocol (only UDP=17 is supported for relay).
+    UnsupportedTransport,
+    /// 486 Allocation Quota Reached (per-user quota exceeded).
+    AllocationQuotaReached,
+    /// 508 Insufficient Capacity (max_alloc reached or relay port pool exhausted).
+    InsufficientCapacity(&'static str),
+    /// Rate limit exceeded (packet dropped silently on data path).
+    RateLimited,
+}
+
+impl TurnError {
+    pub const fn stun_error_code(&self) -> u16 {
+        match self {
+            TurnError::TryAlternate(_) => 300,
+            TurnError::BadRequest(_) => 400,
+            TurnError::Forbidden(_) => 403,
+            TurnError::AllocationMismatch(_) => 437,
+            TurnError::WrongCredentials => 441,
+            TurnError::UnsupportedTransport => 442,
+            TurnError::AllocationQuotaReached => 486,
+            TurnError::InsufficientCapacity(_) => 508,
+            TurnError::RateLimited => 429,
+        }
+    }
+
+    pub const fn reason_phrase(&self) -> &'static str {
+        match self {
+            TurnError::TryAlternate(_) => "Try Alternate",
+            TurnError::BadRequest(_) => "Bad Request",
+            TurnError::Forbidden(_) => "Forbidden",
+            TurnError::AllocationMismatch(_) => "Allocation Mismatch",
+            TurnError::WrongCredentials => "Wrong Credentials",
+            TurnError::UnsupportedTransport => "Unsupported Transport Protocol",
+            TurnError::AllocationQuotaReached => "Allocation Quota Reached",
+            TurnError::InsufficientCapacity(_) => "Insufficient Capacity",
+            TurnError::RateLimited => "Rate Limited",
+        }
+    }
+}
+
+impl fmt::Display for TurnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.stun_error_code(), self.reason_phrase())
+    }
+}
+
+impl std::error::Error for TurnError {}

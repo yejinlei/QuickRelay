@@ -1,0 +1,12 @@
+[package]
+name = "quickrelay-core"
+description = "Per-core lock-free TURN allocation state machine, port pool, rate limiter, and non-O(N) expiry for QuickRelay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quickrelay-protocol.workspace = true
+quickrelay-auth.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "quickrelay-auth"
+description = "STUN/TURN authentication, key derivation, and multi-instance isolated nonce management for QuickRelay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+quickrelay-protocol.workspace = true
+hmac.workspace = true
+md5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true

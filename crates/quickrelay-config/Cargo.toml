@@ -1,0 +1,13 @@
+[package]
+name = "quickrelay-config"
+description = "Static TOML/CLI configuration, multi-instance validation, and non-persistent runtime config store for QuickRelay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+quickrelay-core.workspace = true

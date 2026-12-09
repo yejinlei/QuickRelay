@@ -1,0 +1,16 @@
+[package]
+name = "quickrelay-metrics"
+description = "Prometheus /metrics, /healthz, /readyz, and dual-authenticated REST dynamic config control plane for QuickRelay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+serde.workspace = true
+quickrelay-auth.workspace = true
+quickrelay-config.workspace = true

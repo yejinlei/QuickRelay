@@ -1,0 +1,659 @@
+//! Single-threaded lock-free TURN UDP/ChannelData relay worker (`TurnEngine`).
+//!
+//! Combines `quickrelay-protocol`, `quickrelay-auth`, and `quickrelay-core`
+//! inside a single `mio::Poll` loop. Relay sockets are registered directly on
+//! the same `Poll` instance so client↔peer forwarding requires zero locks and
+//! zero per-packet heap allocations on the ChannelData fast path.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mio::net::UdpSocket;
+use mio::{Events, Interest, Poll, Token};
+
+use quickrelay_auth::{AuthError, CredentialProvider};
+use quickrelay_core::{
+    decode_channel_data, encode_channel_data, is_channel_data, AllocShard, ClientTransport,
+    FiveTuple, ShardConfig, TurnError, TRANSPORT_UDP,
+};
+use quickrelay_protocol::address::MappedAddress;
+use quickrelay_protocol::attribute::{Attribute, ErrorCode};
+use quickrelay_protocol::integrity::IntegrityAlgorithm;
+use quickrelay_protocol::message::{build_response, parse};
+use quickrelay_protocol::message_type::{Class, Method};
+use quickrelay_protocol::TransactionId;
+
+#[inline]
+fn to_mapped(addr: SocketAddr) -> MappedAddress {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            MappedAddress::from_ipv4(o[0], o[1], o[2], o[3], addr.port())
+        }
+        IpAddr::V6(v6) => MappedAddress::from_ipv6(v6.octets(), addr.port()),
+    }
+}
+
+#[inline]
+fn from_mapped(m: &MappedAddress) -> SocketAddr {
+    if let Some((a, b, c, d)) = m.ipv4() {
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)), m.port)
+    } else {
+        SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::from(m.ip)), m.port)
+    }
+}
+
+const LISTENER_TOKEN: Token = Token(0);
+const FIRST_RELAY_TOKEN: usize = 1;
+
+/// Lock-free counters updated by [`TurnEngine`] and scraped by `quickrelay-metrics`.
+#[derive(Debug, Default)]
+pub struct TurnCounters {
+    pub active_allocations: AtomicU64,
+    pub allocate_requests: AtomicU64,
+    pub allocate_errors: AtomicU64,
+    pub relayed_packets_c2p: AtomicU64,
+    pub relayed_packets_p2c: AtomicU64,
+    pub relayed_bytes_c2p: AtomicU64,
+    pub relayed_bytes_p2c: AtomicU64,
+    pub dropped_packets: AtomicU64,
+}
+
+/// Handle to stop or drain a running [`TurnEngine`] from another thread.
+#[derive(Clone)]
+pub struct TurnControl {
+    stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
+    counters: Arc<TurnCounters>,
+}
+
+impl TurnControl {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.drain.store(draining, Ordering::Relaxed);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.drain.load(Ordering::Relaxed)
+    }
+
+    pub fn counters(&self) -> &Arc<TurnCounters> {
+        &self.counters
+    }
+}
+
+/// Lock-free TURN relay worker bound to one UDP listening socket.
+pub struct TurnEngine {
+    poll: Poll,
+    listener: UdpSocket,
+    server_addr: SocketAddr,
+    auth: Arc<dyn CredentialProvider>,
+    shard: AllocShard,
+    next_token: usize,
+    /// Token -> (relay_addr, socket)
+    relays_by_token: HashMap<Token, (SocketAddr, UdpSocket)>,
+    /// relay_addr -> Token
+    token_by_relay: HashMap<SocketAddr, Token>,
+    /// Pre-bound / recycled relay sockets (relay_addr -> (Token, UdpSocket)) to avoid
+    /// per-Allocate bind() syscalls on the hot path.
+    idle_relays: HashMap<SocketAddr, (Token, UdpSocket)>,
+    stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
+    counters: Arc<TurnCounters>,
+}
+
+impl TurnEngine {
+    /// Bind the TURN UDP listener and initialize the lock-free `AllocShard`.
+    pub fn bind(
+        listen_addr: SocketAddr,
+        shard_config: ShardConfig,
+        auth: Arc<dyn CredentialProvider>,
+    ) -> io::Result<(Self, TurnControl)> {
+        let poll = Poll::new()?;
+        let mut listener = UdpSocket::bind(listen_addr)?;
+        let server_addr = listener.local_addr()?;
+        poll.registry()
+            .register(&mut listener, LISTENER_TOKEN, Interest::READABLE)?;
+
+        let shard = AllocShard::new(shard_config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(TurnCounters::default());
+        let control = TurnControl {
+            stop: Arc::clone(&stop),
+            drain: Arc::clone(&drain),
+            counters: Arc::clone(&counters),
+        };
+
+        Ok((
+            Self {
+                poll,
+                listener,
+                server_addr,
+                auth,
+                shard,
+                next_token: FIRST_RELAY_TOKEN,
+                relays_by_token: HashMap::new(),
+                token_by_relay: HashMap::new(),
+                idle_relays: HashMap::new(),
+                stop,
+                drain,
+                counters,
+            },
+            control,
+        ))
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.server_addr
+    }
+
+    /// Run the event loop until `TurnControl::stop()` is called.
+    pub fn run(&mut self) -> io::Result<()> {
+        let mut events = Events::with_capacity(1024);
+        // Reusable stack buffers: zero per-packet heap allocation on the hot path.
+        let mut recv_buf = [0u8; 65_536];
+        let mut send_buf = [0u8; 65_536];
+
+        while !self.stop.load(Ordering::Relaxed) {
+            self.shard.set_draining(self.drain.load(Ordering::Relaxed));
+
+            if let Err(e) = self.poll.poll(&mut events, Some(Duration::from_millis(20))) {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+
+            let now = unix_now_secs();
+            for event in events.iter() {
+                if event.token() == LISTENER_TOKEN {
+                    loop {
+                        match self.listener.recv_from(&mut recv_buf) {
+                            Ok((n, src)) => {
+                                self.handle_client_datagram(&recv_buf[..n], src, now);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    let tok = event.token();
+                    self.handle_relay_readable(tok, &mut recv_buf, &mut send_buf, now);
+                }
+            }
+
+            // Non-O(N) expiry sweep on every tick.
+            let freed = self.shard.sweep_expired(now);
+            for relay_addr in freed {
+                self.close_relay_socket(relay_addr);
+            }
+            self.counters
+                .active_allocations
+                .store(self.shard.active_allocations() as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn handle_client_datagram(&mut self, data: &[u8], client_addr: SocketAddr, now: u64) {
+        let five_tuple = FiveTuple {
+            client_addr,
+            server_addr: self.server_addr,
+            transport: ClientTransport::Udp,
+        };
+
+        // Fast path: ChannelData (0x4000..=0x7FFF), zero heap allocations.
+        if is_channel_data(data) {
+            if let Some((ch, payload)) = decode_channel_data(data) {
+                match self
+                    .shard
+                    .authorize_channel_to_peer(five_tuple, ch, payload.len(), now)
+                {
+                    Ok((relay_addr, peer_addr)) => {
+                        if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
+                            if let Some((_, sock)) = self.relays_by_token.get(&tok) {
+                                if sock.send_to(payload, peer_addr).is_ok() {
+                                    self.counters
+                                        .relayed_packets_c2p
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.counters
+                                        .relayed_bytes_c2p
+                                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            return;
+        }
+
+        // STUN/TURN control or Send Indication.
+        let Ok(msg) = parse(data) else {
+            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+
+        let txid = msg.header.transaction_id();
+        match (msg.header.msg_type.method(), msg.header.msg_type.class()) {
+            (Method::Binding, Class::Request) => {
+                let attrs = [Attribute::XorMappedAddress(to_mapped(client_addr))];
+                if let Ok(wire) = build_response(0x0101, &txid, &attrs, None, false) {
+                    let _ = self.listener.send_to(&wire, client_addr);
+                }
+            }
+            (Method::Send, Class::Indication) => {
+                let mut peer_addr = None;
+                let mut payload: Option<&[u8]> = None;
+                for attr in &msg.attributes {
+                    match attr {
+                        Attribute::XorPeerAddress(addr) => peer_addr = Some(from_mapped(addr)),
+                        Attribute::Data(bytes) => payload = Some(bytes.as_slice()),
+                        _ => {}
+                    }
+                }
+                if let (Some(peer), Some(body)) = (peer_addr, payload) {
+                    match self
+                        .shard
+                        .authorize_client_to_peer(five_tuple, peer, body.len(), now)
+                    {
+                        Ok(relay_addr) => {
+                            if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
+                                if let Some((_, sock)) = self.relays_by_token.get(&tok) {
+                                    if sock.send_to(body, peer).is_ok() {
+                                        self.counters
+                                            .relayed_packets_c2p
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        self.counters
+                                            .relayed_bytes_c2p
+                                            .fetch_add(body.len() as u64, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            (Method::Allocate, Class::Request) => {
+                self.counters.allocate_requests.fetch_add(1, Ordering::Relaxed);
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0113, &txid, client_addr, now) else {
+                    self.counters.allocate_errors.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let mut req_transport: Option<u8> = None;
+                let mut req_lifetime = None;
+                for attr in &msg.attributes {
+                    match attr {
+                        Attribute::RequestedTransport(proto) => {
+                            req_transport = Some(if proto.eq_ignore_ascii_case("UDP") {
+                                TRANSPORT_UDP
+                            } else {
+                                6
+                            });
+                        }
+                        Attribute::Lifetime(lt) => req_lifetime = Some(*lt),
+                        _ => {}
+                    }
+                }
+                let proto = req_transport.unwrap_or(TRANSPORT_UDP);
+                match self
+                    .shard
+                    .allocate(five_tuple, &ctx.username, proto, req_lifetime, now)
+                {
+                    Ok(res) => {
+                        if self.open_relay_socket(res.relay_addr).is_err() {
+                            let _ = self.shard.refresh(five_tuple, &ctx.username, Some(0), now);
+                            self.send_turn_error(
+                                0x0113,
+                                &txid,
+                                client_addr,
+                                &TurnError::InsufficientCapacity("failed to bind relay socket"),
+                                Some((&ctx.response_key, ctx.algorithm)),
+                            );
+                            self.counters.allocate_errors.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        let attrs = [
+                            Attribute::XorRelayedAddress(to_mapped(res.relay_addr)),
+                            Attribute::XorMappedAddress(to_mapped(client_addr)),
+                            Attribute::Lifetime(res.lifetime_secs),
+                        ];
+                        if let Ok(wire) = build_response(
+                            0x0103,
+                            &txid,
+                            &attrs,
+                            Some((&ctx.response_key, ctx.algorithm)),
+                            false,
+                        ) {
+                            let _ = self.listener.send_to(&wire, client_addr);
+                        }
+                    }
+                    Err(e) => {
+                        self.counters.allocate_errors.fetch_add(1, Ordering::Relaxed);
+                        self.send_turn_error(
+                            0x0113,
+                            &txid,
+                            client_addr,
+                            &e,
+                            Some((&ctx.response_key, ctx.algorithm)),
+                        );
+                    }
+                }
+            }
+            (Method::Refresh, Class::Request) => {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0114, &txid, client_addr, now) else {
+                    return;
+                };
+                let req_lifetime = msg.attributes.iter().find_map(|a| match a {
+                    Attribute::Lifetime(lt) => Some(*lt),
+                    _ => None,
+                });
+                match self
+                    .shard
+                    .refresh(five_tuple, &ctx.username, req_lifetime, now)
+                {
+                    Ok((lifetime, freed)) => {
+                        if let Some(addr) = freed {
+                            self.close_relay_socket(addr);
+                        }
+                        let attrs = [Attribute::Lifetime(lifetime)];
+                        if let Ok(wire) = build_response(
+                            0x0104,
+                            &txid,
+                            &attrs,
+                            Some((&ctx.response_key, ctx.algorithm)),
+                            false,
+                        ) {
+                            let _ = self.listener.send_to(&wire, client_addr);
+                        }
+                    }
+                    Err(e) => self.send_turn_error(
+                        0x0114,
+                        &txid,
+                        client_addr,
+                        &e,
+                        Some((&ctx.response_key, ctx.algorithm)),
+                    ),
+                }
+            }
+            (Method::CreatePermission, Class::Request) => {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0118, &txid, client_addr, now) else {
+                    return;
+                };
+                let peer_ips: Vec<IpAddr> = msg
+                    .attributes
+                    .iter()
+                    .filter_map(|a| match a {
+                        Attribute::XorPeerAddress(addr) => Some(from_mapped(addr).ip()),
+                        _ => None,
+                    })
+                    .collect();
+                match self
+                    .shard
+                    .create_permission(five_tuple, &ctx.username, &peer_ips, now)
+                {
+                    Ok(()) => {
+                        if let Ok(wire) = build_response(
+                            0x0108,
+                            &txid,
+                            &[],
+                            Some((&ctx.response_key, ctx.algorithm)),
+                            false,
+                        ) {
+                            let _ = self.listener.send_to(&wire, client_addr);
+                        }
+                    }
+                    Err(e) => self.send_turn_error(
+                        0x0118,
+                        &txid,
+                        client_addr,
+                        &e,
+                        Some((&ctx.response_key, ctx.algorithm)),
+                    ),
+                }
+            }
+            (Method::ChannelBind, Class::Request) => {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0119, &txid, client_addr, now) else {
+                    return;
+                };
+                let mut ch = None;
+                let mut peer = None;
+                for attr in &msg.attributes {
+                    match attr {
+                        Attribute::ChannelNumber(n) => ch = Some(*n),
+                        Attribute::XorPeerAddress(addr) => peer = Some(from_mapped(addr)),
+                        _ => {}
+                    }
+                }
+                match (ch, peer) {
+                    (Some(c), Some(p)) => match self
+                        .shard
+                        .channel_bind(five_tuple, &ctx.username, c, p, now)
+                    {
+                        Ok(()) => {
+                            if let Ok(wire) = build_response(
+                                0x0109,
+                                &txid,
+                                &[],
+                                Some((&ctx.response_key, ctx.algorithm)),
+                                false,
+                            ) {
+                                let _ = self.listener.send_to(&wire, client_addr);
+                            }
+                        }
+                        Err(e) => self.send_turn_error(
+                            0x0119,
+                            &txid,
+                            client_addr,
+                            &e,
+                            Some((&ctx.response_key, ctx.algorithm)),
+                        ),
+                    },
+                    _ => self.send_turn_error(
+                        0x0119,
+                        &txid,
+                        client_addr,
+                        &TurnError::BadRequest("missing CHANNEL-NUMBER or XOR-PEER-ADDRESS"),
+                        Some((&ctx.response_key, ctx.algorithm)),
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_relay_readable(
+        &mut self,
+        tok: Token,
+        recv_buf: &mut [u8; 65_536],
+        send_buf: &mut [u8; 65_536],
+        now: u64,
+    ) {
+        let Some(&(relay_addr, _)) = self.relays_by_token.get(&tok) else {
+            return;
+        };
+        loop {
+            let recv_res = match self.relays_by_token.get(&tok) {
+                Some((_, sock)) => sock.recv_from(recv_buf),
+                None => break,
+            };
+            match recv_res {
+                Ok((n, peer_addr)) => {
+                    match self
+                        .shard
+                        .authorize_peer_to_client(relay_addr, peer_addr, n, now)
+                    {
+                        Ok((five_tuple, Some(ch))) => {
+                            // Zero-allocation ChannelData fast path (peer -> client).
+                            if let Some(written) =
+                                encode_channel_data(ch, &recv_buf[..n], false, send_buf)
+                            {
+                                if self
+                                    .listener
+                                    .send_to(&send_buf[..written], five_tuple.client_addr)
+                                    .is_ok()
+                                {
+                                    self.counters
+                                        .relayed_packets_p2c
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.counters
+                                        .relayed_bytes_p2c
+                                        .fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Ok((five_tuple, None)) => {
+                            // Data Indication (peer -> client).
+                            let txid = TransactionId::random();
+                            let attrs = [
+                                Attribute::XorPeerAddress(to_mapped(peer_addr)),
+                                Attribute::Data(recv_buf[..n].to_vec()),
+                            ];
+                            if let Ok(wire) = build_response(0x0017, &txid, &attrs, None, false) {
+                                if self.listener.send_to(&wire, five_tuple.client_addr).is_ok() {
+                                    self.counters
+                                        .relayed_packets_p2c
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.counters
+                                        .relayed_bytes_p2c
+                                        .fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn authenticate_or_challenge(
+        &self,
+        datagram: &[u8],
+        attrs: &[Attribute],
+        error_msg_type: u16,
+        txid: &TransactionId,
+        client_addr: SocketAddr,
+        now: u64,
+    ) -> Option<quickrelay_auth::AuthContext> {
+        let mut username = None;
+        let mut realm = None;
+        let mut nonce = None;
+        let mut alg = IntegrityAlgorithm::Sha1;
+        for a in attrs {
+            match a {
+                Attribute::Username(u) => username = Some(u.as_str()),
+                Attribute::Realm(r) => realm = Some(r.as_str()),
+                Attribute::Nonce(n) => nonce = Some(n.as_str()),
+                Attribute::MessageIntegritySha256(_) => alg = IntegrityAlgorithm::Sha256,
+                _ => {}
+            }
+        }
+        match self
+            .auth
+            .authenticate_request(datagram, username, realm, nonce, alg, now)
+        {
+            Ok(ctx) => Some(ctx),
+            Err(err) => {
+                self.send_auth_error(error_msg_type, txid, client_addr, &err, now);
+                None
+            }
+        }
+    }
+
+    fn send_auth_error(
+        &self,
+        error_msg_type: u16,
+        txid: &TransactionId,
+        client_addr: SocketAddr,
+        err: &AuthError,
+        now: u64,
+    ) {
+        let fresh_nonce = self.auth.issue_nonce(now);
+        let ec = ErrorCode::from_number(err.stun_error_code())
+            .unwrap_or_else(|_| ErrorCode::from_number(401).unwrap());
+        let attrs = [
+            Attribute::ErrorCode(ec),
+            Attribute::Realm(self.auth.realm().to_owned()),
+            Attribute::Nonce(fresh_nonce),
+        ];
+        if let Ok(wire) = build_response(error_msg_type, txid, &attrs, None, false) {
+            let _ = self.listener.send_to(&wire, client_addr);
+        }
+    }
+
+    fn send_turn_error(
+        &self,
+        error_msg_type: u16,
+        txid: &TransactionId,
+        client_addr: SocketAddr,
+        err: &TurnError,
+        integrity: Option<(&[u8], IntegrityAlgorithm)>,
+    ) {
+        let ec = ErrorCode::from_number(err.stun_error_code())
+            .unwrap_or_else(|_| ErrorCode::from_number(500).unwrap());
+        let mut attrs = vec![Attribute::ErrorCode(ec)];
+        if let TurnError::TryAlternate(alt) = err {
+            attrs.push(Attribute::AlternateServer(to_mapped(*alt)));
+        }
+        if let Ok(wire) = build_response(error_msg_type, txid, &attrs, integrity, false) {
+            let _ = self.listener.send_to(&wire, client_addr);
+        }
+    }
+
+    fn open_relay_socket(&mut self, relay_addr: SocketAddr) -> io::Result<()> {
+        if let Some((tok, sock)) = self.idle_relays.remove(&relay_addr) {
+            self.relays_by_token.insert(tok, (relay_addr, sock));
+            self.token_by_relay.insert(relay_addr, tok);
+            return Ok(());
+        }
+        let mut sock = UdpSocket::bind(relay_addr)?;
+        let tok = Token(self.next_token);
+        self.next_token += 1;
+        self.poll
+            .registry()
+            .register(&mut sock, tok, Interest::READABLE)?;
+        self.relays_by_token.insert(tok, (relay_addr, sock));
+        self.token_by_relay.insert(relay_addr, tok);
+        Ok(())
+    }
+
+    fn close_relay_socket(&mut self, relay_addr: SocketAddr) {
+        if let Some(tok) = self.token_by_relay.remove(&relay_addr) {
+            if let Some((_, mut sock)) = self.relays_by_token.remove(&tok) {
+                if self.idle_relays.len() < 512 {
+                    self.idle_relays.insert(relay_addr, (tok, sock));
+                } else {
+                    let _ = self.poll.registry().deregister(&mut sock);
+                }
+            }
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

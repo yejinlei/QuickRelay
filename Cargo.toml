@@ -4,6 +4,10 @@ members = [
     "crates/quickrelay-protocol",
     "crates/quickrelay-binding",
     "crates/quickrelay-transport",
+    "crates/quickrelay-auth",
+    "crates/quickrelay-core",
+    "crates/quickrelay-config",
+    "crates/quickrelay-metrics",
     "crates/quickrelay-server",
 ]
 
@@ -59,6 +63,10 @@ rustls = "0.23"
 quickrelay-protocol = { path = "crates/quickrelay-protocol", version = "0.1.0" }
 quickrelay-binding = { path = "crates/quickrelay-binding", version = "0.1.0" }
 quickrelay-transport = { path = "crates/quickrelay-transport", version = "0.1.0" }
+quickrelay-auth = { path = "crates/quickrelay-auth", version = "0.1.0" }
+quickrelay-core = { path = "crates/quickrelay-core", version = "0.1.0" }
+quickrelay-config = { path = "crates/quickrelay-config", version = "0.1.0" }
+quickrelay-metrics = { path = "crates/quickrelay-metrics", version = "0.1.0" }
 
 [profile.release]
 opt-level = 3

@@ -1,24 +1,47 @@
-# QuickRelay configuration example.
-#
-# SKELETON: only the shape is fixed here. The full parameter set is decided by
-# YEJ-147 (Stage 4). See docs/architecture/architecture.md for the design of
-# each parameter and docs/architecture/workspace-layout.md for crate ownership.
-#
-# Static configuration (requires a restart) and runtime-changeable
-# configuration are two separate sets; the runtime set is served by the REST
-# endpoints described in architecture.md section 9.
+# QuickRelay Configuration Example
+# Aligned with coturn common parameters + multi-instance horizontal scaling (architecture.md §7.4).
 
-# [server]
-# listening-ip = []
-# listening-port = 3478
-# num-workers = 0          # 0 = one worker per physical core
-# udp-rbuf-size = 4194304  # per-worker SO_RCVBUF
+[server]
+instance_id = "quickrelay-1"       # Multi-instance unique ID (metrics + nonce isolation)
+listening_ip = ["0.0.0.0"]         # coturn: listening-ip
+listening_port = 3478              # coturn: listening-port
+num_workers = 0                    # 0 = one worker per physical core
+udp_rbuf_size = 4194304            # per-worker SO_RCVBUF (4 MiB)
+log_level = "info"
 
-# [tls]
-# tls-listening-port = 5349
+[turn]
+relay_ip = "127.0.0.1"             # coturn: relay-ip
+min_port = 49152                   # coturn: min-port (disjoint per instance)
+max_port = 57000                   # coturn: max-port (disjoint per instance)
+peer_relay_ranges = []             # optional: [[57001, 65000]] for startup overlap check
+max_allocations = 5000             # design headroom (~16 MB state table)
+max_allocations_per_user = 64      # coturn: user-quota
+max_bps = 0                        # coturn: max-bps (0 = unlimited)
+# alternate_server = "192.168.0.11:3478"  # 300 Try Alternate redirect on overload/drain
+allow_udp_relay = true
+allow_tcp_relay = true
 
-# [auth]
-# realm = "quickrelay"
+[tls]
+enabled = false
+tls_listening_port = 5349          # coturn: tls-listening-port
+tls_min_version = "1.3"            # "1.3" (default) or "1.2"
+# cert_path = "/etc/quickrelay/cert.pem"
+# key_path = "/etc/quickrelay/key.pem"
 
-# [rest]
-# bind-addr = "127.0.0.1:8081"
+[auth]
+realm = "quickrelay"               # coturn: realm
+auth_namespace = "default"         # multi-instance credential namespace
+# static_auth_secret = "change-me" # coturn: static-auth-secret (WebRTC ephemeral creds)
+users = []                         # coturn: user=name:password
+nonce_ttl_secs = 600
+
+[rest]
+enabled = false                    # off by default (architecture.md §9)
+bind_addr = "127.0.0.1:8081"       # loopback by default
+# bearer_token = "replace-me"
+# hmac_secret = "replace-me"
+hmac_max_skew_secs = 30
+
+[metrics]
+enabled = true
+bind_addr = "127.0.0.1:9090"
