@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuickRelay 用户手册</title>
+<style>
+  :root { --bg:#070d1a; --surface:#0f172a; --card:#162033; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --border:#1e293b; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  body { background:var(--bg); color:var(--text); line-height:1.75; }
+  nav { display:flex; justify-content:space-between; align-items:center; max-width:960px; margin:0 auto; padding:20px 24px; border-bottom:1px solid var(--border); }
+  nav a { color:var(--muted); text-decoration:none; margin-left:20px; font-size:14px; }
+  nav a:hover, nav a.active { color:var(--accent); font-weight:600; }
+  main { max-width:960px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:34px; margin-bottom:10px; }
+  .lead { color:var(--muted); margin-bottom:32px; }
+  h2 { font-size:22px; color:var(--accent); margin:36px 0 14px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+  h3 { font-size:17px; margin:20px 0 8px; }
+  p, li { color:#cbd5e1; margin-bottom:10px; }
+  ul { padding-left:22px; }
+  pre { background:#020617; border:1px solid var(--border); border-radius:10px; padding:16px; overflow:auto; margin:12px 0 20px; font-size:13px; color:#e2e8f0; }
+  code { background:#1e293b; padding:2px 6px; border-radius:4px; font-size:13px; }
+  pre code { background:none; padding:0; }
+  table { width:100%; border-collapse:collapse; margin:14px 0 22px; font-size:14px; }
+  th, td { border:1px solid var(--border); padding:10px 12px; text-align:left; }
+  th { background:var(--card); color:var(--accent); }
+</style>
+</head>
+<body>
+<nav>
+  <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
+  <div>
+    <a href="index.html">主页</a>
+    <a class="active" href="user-manual.html">用户手册</a>
+    <a href="architecture-manual.html">架构手册</a>
+  </div>
+</nav>
+<main>
+  <h1>QuickRelay 用户手册</h1>
+  <p class="lead">从零构建、配置启动、Web 管理台操作到多实例横向扩容的完整运维指南。</p>
+
+  <h2>1. 快速构建与启动</h2>
+  <pre><code># 1. 编译 Release 二进制
+cargo build --release --bin quickrelay
+
+# 2. 使用统一配置文件启动（包含 TURN 中继 + /admin 控制台 + /metrics + REST）
+./target/release/quickrelay --config config.example.toml
+
+# 3. 浏览器打开内置管理与性能测试控制台
+# http://127.0.0.1:9090/admin</code></pre>
+
+  <h2>2. 核心配置说明（config.example.toml）</h2>
+  <table>
+    <thead><tr><th>配置段 / 键</th><th>默认值</th><th>说明（含 coturn 对照）</th></tr></thead>
+    <tbody>
+      <tr><td><code>server.instance_id</code></td><td><code>quickrelay-1</code></td><td>多实例唯一标识，用于 Prometheus 标签与 Nonce 隔离</td></tr>
+      <tr><td><code>server.listening_port</code></td><td><code>3478</code></td><td>STUN/TURN UDP &amp; TCP 监听端口（coturn: <code>listening-port</code>）</td></tr>
+      <tr><td><code>turn.relay_ip</code></td><td><code>127.0.0.1</code></td><td>对外通告的 Relay IP（coturn: <code>relay-ip</code>）</td></tr>
+      <tr><td><code>turn.min_port / max_port</code></td><td><code>49152..57000</code></td><td>互斥 Relay 端口段（coturn: <code>min-port</code> / <code>max-port</code>）</td></tr>
+      <tr><td><code>turn.max_allocations</code></td><td><code>5000</code></td><td>单实例最大并发 Allocation（约 16 MB 状态表）</td></tr>
+      <tr><td><code>turn.alternate_server</code></td><td>可选</td><td>满载或 Drain 时返回 <code>300 Try Alternate</code> 的目标实例地址</td></tr>
+      <tr><td><code>auth.static_auth_secret</code></td><td>可选</td><td>WebRTC Ephemeral 临时凭证共享密钥（coturn: <code>static-auth-secret</code>）</td></tr>
+      <tr><td><code>rest.enabled / bind_addr</code></td><td><code>false / 127.0.0.1:8081</code></td><td>动态变更 REST 接口（默认关闭且仅绑回环）</td></tr>
+    </tbody>
+  </table>
+
+  <h2>3. 内置 Web 管理与性能测试台（/admin）</h2>
+  <ul>
+    <li><strong>实时监控大盘</strong>：自动轮询 <code>/metrics</code> 与 <code>/readyz</code>，展示活跃 Allocation、C2P/P2C 转发包数与字节数、丢包计数。</li>
+    <li><strong>接入控制（ACL）</strong>：通过 <code>POST /api/v1/acl</code> 动态更新 IP 允许/拒绝列表，仅内存生效、不落盘。</li>
+    <li><strong>优雅排空（Graceful Drain）</strong>：点击「进入排空」或调用 <code>POST /api/v1/drain</code>，<code>/readyz</code> 立即返回 <code>503</code>，新 <code>Allocate</code> 重定向至备用实例，存量会话不受影响。</li>
+    <li><strong>内置性能自检</strong>：点击「一键运行性能自检」调用 <code>POST /api/v1/perf/run</code>，实时返回 P50/P99 时延与达标状态。</li>
+  </ul>
+
+  <h2>4. 多实例横向扩展部署</h2>
+  <p>每个实例分配互斥的 <code>min_port..max_port</code> 与唯一的 <code>instance_id</code>，并通过 <code>docker-compose.multi-instance.yml</code> 启动：</p>
+  <pre><code>docker-compose -f docker-compose.multi-instance.yml up -d --build</code></pre>
+
+  <h2>5. 运行全量测试与 ffmpeg 媒体中继验证</h2>
+  <pre><code># 全量 309 项单元与集成测试
+cargo test --workspace
+
+# Release 模式 Allocate P99 时延与本机 ffmpeg H.264 RTP 中继实测
+cargo test --release -p quickrelay-server --test perf_and_ffmpeg -- --nocapture</code></pre>
+</main>
+</body>
+</html>
