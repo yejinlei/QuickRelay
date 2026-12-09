@@ -40,6 +40,8 @@ pub struct FiveTuple {
 #[derive(Debug, Clone)]
 pub struct ShardConfig {
     pub relay_ip: IpAddr,
+    /// Optional IPv6 relay address for RFC 6156 dual-stack allocations.
+    pub relay_ipv6: Option<std::net::Ipv6Addr>,
     pub relay_port_min: u16,
     pub relay_port_max: u16,
     pub max_allocations: usize,
@@ -48,20 +50,55 @@ pub struct ShardConfig {
     pub max_bps_per_alloc: u64,
     /// Optional peer instance to redirect to (`300 Try Alternate`) when full or draining.
     pub alternate_server: Option<SocketAddr>,
+    /// Block relaying to link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`) & multicast (SSRF guard).
+    pub block_metadata_peers: bool,
+    /// Block relaying to loopback (`127.0.0.0/8`, `::1`). Disabled by default for local tests; enable in prod.
+    pub block_loopback_peers: bool,
 }
 
 impl Default for ShardConfig {
     fn default() -> Self {
         Self {
             relay_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            relay_ipv6: None,
             relay_port_min: 49152,
             relay_port_max: 65535,
             max_allocations: 5_000,
             max_allocations_per_user: 64,
             max_bps_per_alloc: 0,
             alternate_server: None,
+            block_metadata_peers: true,
+            block_loopback_peers: false,
         }
     }
+}
+
+/// SSRF guard: returns `true` if `ip` is forbidden as a TURN relay peer target.
+#[inline]
+pub fn is_peer_ip_denied(ip: IpAddr, block_metadata: bool, block_loopback: bool) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if block_loopback && ip.is_loopback() {
+        return true;
+    }
+    if block_metadata {
+        match ip {
+            IpAddr::V4(v4) => {
+                // 169.254.0.0/16 (AWS/GCP/Azure metadata & link-local)
+                if v4.is_link_local() || v4.is_broadcast() {
+                    return true;
+                }
+            }
+            IpAddr::V6(v6) => {
+                // fe80::/10 link-local
+                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Active TURN allocation state.
@@ -297,6 +334,13 @@ impl AllocShard {
         }
         let exp = now_secs.saturating_add(PERMISSION_LIFETIME_SECS);
         for &ip in peer_ips {
+            if is_peer_ip_denied(
+                ip,
+                self.config.block_metadata_peers,
+                self.config.block_loopback_peers,
+            ) {
+                return Err(TurnError::Forbidden("peer IP blocked by SSRF policy"));
+            }
             alloc.permissions.insert(ip, exp);
         }
         Ok(())
@@ -313,6 +357,13 @@ impl AllocShard {
     ) -> Result<(), TurnError> {
         if !(CHANNEL_MIN..=CHANNEL_MAX).contains(&channel_number) {
             return Err(TurnError::BadRequest("channel number out of range"));
+        }
+        if is_peer_ip_denied(
+            peer_addr.ip(),
+            self.config.block_metadata_peers,
+            self.config.block_loopback_peers,
+        ) {
+            return Err(TurnError::Forbidden("peer IP blocked by SSRF policy"));
         }
         let id = *self
             .by_tuple
@@ -665,5 +716,29 @@ mod tests {
         let freed = shard.sweep_expired(1060);
         assert_eq!(freed.len(), 5_000);
         assert_eq!(shard.active_allocations(), 0);
+    }
+
+    #[test]
+    fn ssrf_blocks_cloud_metadata_and_multicast() {
+        let mut shard = AllocShard::new(ShardConfig {
+            relay_port_min: 51000,
+            relay_port_max: 51010,
+            block_metadata_peers: true,
+            block_loopback_peers: true,
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        let t1 = tuple(10001);
+        shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100).unwrap();
+        // 169.254.169.254 cloud metadata -> 403 Forbidden
+        let err = shard
+            .create_permission(t1, "alice", &[IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))], 101)
+            .unwrap_err();
+        assert_eq!(err.stun_error_code(), 403);
+        // 127.0.0.1 loopback when block_loopback_peers = true -> 403 Forbidden
+        let err2 = shard
+            .create_permission(t1, "alice", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 101)
+            .unwrap_err();
+        assert_eq!(err2.stun_error_code(), 403);
     }
 }

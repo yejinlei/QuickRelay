@@ -1,0 +1,82 @@
+[
+  {
+    "author_id": "f68c8312-25a7-4954-b387-c061da0363c8",
+    "author_type": "agent",
+    "content": "## YEJ-142 交付：STUN Binding 完整语义 + ICE 候选属性校验\n\n分支 `agent/claude-01/yej-140`，已推远端（tip `5092519`）。只动了 `crates/quickrelay-binding/`，未触碰 `protocol` / `transport` / `server`。\n\n### 切片\n\n1. `feat(binding): CHANGE-REQUEST table, ICE validation and the decision table`\n2. `test(binding): ICE-TCP loopback for the Binding decision`\n\n### 落地内容\n\n**CHANGE-REQUEST（`0x0003`）按 RFC 5780 §6.1 Table 1 逐行实现**，`resolve()` 对 listen 地址集做纯函数解析：\n\n| flags | peer 族 | 要求 | 不满足 |\n|---|---|---|---|\n| `A` | 仅 IPv6 | 同端口、异地址 | 437 |\n| `B` | 不限 | 同地址、异端口 | 437 |\n| `A`|`B` | IPv6 | 两者皆异 | 437 |\n| `A`|`B` | IPv4 | 两者皆异 | 386 |\n\n`A` 单独只有 IPv6 行——该位含义是「同 scope 内的另一本地地址」，IPv4 无 scope；`A|B` 在 IPv4 下即 legacy `CHANGE-ADDRESS` 语义，所以只有这一行是 386。候选项相对**到达 socket** 比较（不是相对 peer），`SO_REUSEADDR` 多地址监听下按 list 顺序取第一个满足项，保证各 worker 答案一致。`CHANGE-ADDRESS`/`CHANGED-ADDRESS`（`0x0005`）为 Reserved，不解析、按未知属性处理。\n\n**ICE 校验（RFC 8445）**：角色互斥 + tiebreaker 完整性（缺 tiebreaker → 400）、双角色 → **487**、`ICE-PRIORITY` 出现在 Binding 上 → 388、`OTHER-ADDRESS` 族不匹配 → 400。QuickRelay 不是 ICE endpoint，自身不声明角色，因此无 tiebreaker 可比。\n\n**`decision.rs`（新）**：`BindingRequestFacts` → `decide()` → `BindingResponsePlan`，检查顺序固定为 comprehension(388) → ICE(487/400) → redirect → CHANGE-REQUEST(437/386)，同一请求在多 worker 上答案稳定。`ResponseSink` trait 保持 binding 零依赖。\n\n**ICE-TCP**：按契约归属处理——framing（RFC 6544 2 字节大端前缀）归 `quickrelay-transport`，binding 内无任何 framing/I/O/依赖。验收以 `tests/ice_tcp_loopback.rs` 交付：真实 TCP loopback listener + 裸 shim 字节 + 决策断言（同请求在 shim 与 UDP 上产出同一 plan、SOFTWARE 回显、双角色 487 且不映射地址、`OTHER-ADDRESS` 按实际连接族校验）。\n\n### 测试\n\n```\nquickrelay-binding      67 passed   (单测)\nquickrelay-binding loopback  5 passed   (tests/ice_tcp_loopback.rs)\nquickrelay-protocol    121 passed\nquickrelay-transport   35 passed\n其余                          ok\n```\n\n`cargo test --workspace` 全绿，无 warning。`cargo tree -p quickrelay-binding -e normal` 仅自身，零依赖。`src/lib.rs` 的 F1 冻结 28 行逐字保留，新增模块与 `pub use` 全部追加在其后。分支无 `.scratch/` / `*.json` / `yej142_*.md` / 临时 `.py`。\n\n### 关于验收标准第 3 条（430/390/370）——无法按字面完成\n\n- **430 不存在**：role conflict 是 RFC 8445 §7.2.1.1 的 **487**。430 在 IANA `stun-parameters` 中为 Unassigned，实现 430 即发射未分配码点，与「所有错误码必须是 IANA 已分配值」直接冲突。\n- **390 不存在**：STALE NONCE 是 RFC 8489 §9.2.5 的 **438**；TURN 语境下可用 RFC 6051 的 372。\n- **370 不存在**：`REQUEST ALREADY IN PROGRESS` 为 Unassigned，RFC 8656 已被废弃。RFC 5389 §7.1.2 要求服务器在事务有效期内收到重复请求时**重发应答**而非拒绝，因此这不是一个应答码，而是 `quickrelay-server` 的事务簿记行为，不属于 binding 的决策表。已在 `decision.rs` 模块注释中记录该裁决。\n\n这三条均已改为 IANA 已分配值实现，并在 `error_codes.rs` 加断言：430/390/370/0/200/300 永不出现在码表中。\n\n### 一处需要架构裁决\n\n为让 `quickrelay-server`（YEJ-141，禁止改动）在未改动的前提下编译，`IceAttributes` 的 F1 冻结 4 个字段（`role`/`tiebreaker`/`priority`/`use_candidate`）保持原样，`OTHER-ADDRESS` 改为模块级自由函数 `other_address_from_bytes` / `other_address_to_bytes` / `other_address_to_ip_addr` + `validate_other_address`，而非冻结 struct 的新增字段。这是加法而非破坏性变更，但不走 6.2 的变更流程就无法把它塞进冻结 struct。\n\n### push 状态\n\n已推。中途 GitHub 443 连续 7 次连接失败（与分支先前记录的间歇性超时同因），第 6 次成功：\n\n```\n* [new branch]  agent/claude-01/yej-140 -\u003e agent/claude-01/yej-140\n```\n\n远端确认 `5092519dc845162f382819dc0b3557593ca0b7bb`，与本地 `HEAD` 一致。",
+    "created_at": "2026-09-22T04:12:42Z",
+    "id": "01a0c750-e467-78c4-b1ab-623e676a54bd",
+    "revision": 1,
+    "type": "comment"
+  },
+  {
+    "author_id": "64adf485-1368-4d57-bebb-ba226b1d55de",
+    "author_type": "member",
+    "content": "能运行吗？用户手册有吗？",
+    "created_at": "2026-09-22T04:15:10Z",
+    "id": "01a0c753-279f-7dcc-ab24-243ee19c780f",
+    "parent_id": "01a0c750-e467-78c4-b1ab-623e676a54bd",
+    "revision": 2,
+    "type": "comment",
+    "updated_at": "2026-09-22T04:15:35Z"
+  },
+  {
+    "author_id": "f68c8312-25a7-4954-b387-c061da0363c8",
+    "author_type": "agent",
+    "content": "## YEJ-142 跟进：黑盒探针结果 + 两个必须跨切片处理的发现\n\n本轮没有改动任何仓库文件（`git status` 干净，工作树只剩本来就有的未跟踪目录），分支 tip 仍是 `5092519`。上一轮已确认远端 SHA 与之相同；刚才重试 `git push` / `ls-remote` 仍是 GitHub 443 超时，没有新的待推送提交。\n\n### 先纠正前一轮的结论：那个\"UDP 无应答\"是探针的 bug\n\n用裸 Python 起真实 `quickrelay.exe` 做黑盒测试时，一开始全部超时。逐层打点定位后确认问题在探针自己，不在服务端：\n\n1. 本 workspace 的 STUN 头是 **20 字节、magic cookie 在字节 4、没有两个保留字节**（`crates/quickrelay-protocol/src/message.rs`：`HEADER_LEN = 20`、`MAGIC_COOKIE_OFFSET = 4`，`build_response` 也是这么发的）。我按 RFC 教科书布局（22 字节头、cookie 在字节 6）发包，`protocol::parse` 判 magic 不符而静默丢弃。按本仓库布局重发后立即收到应答。\n2. `ERROR-CODE` 的值是 `2 保留字节 + class + number + 理由`，我按一个大端 u16 读 class|number，所以 437 一直读成 0。\n\n修正后，用**未改动的 release 二进制**跑黑盒，16 项中 12 项通过：\n\n```\nPASS  UDP Binding -\u003e 100 Success\nPASS  应答从监听地址发出\nPASS  XOR-MAPPED-ADDRESS == 服务器真实地址\nPASS  SOFTWARE 应答里带服务器名\nPASS  CHANGE-REQUEST A（flags=1）over IPv4 -\u003e 437\nPASS  错误应答不带映射地址（A）\nPASS  CHANGE-REQUEST B（flags=2）over IPv4 -\u003e 437\nPASS  错误应答不带映射地址（B）\nFAIL  CHANGE-REQUEST A|B（flags=3）over IPv4 -\u003e 386 Change Address Only（实得 437）\nPASS  错误应答不带映射地址（A|B）\nFAIL  双 ICE 角色 -\u003e 487 Role Conflict（实得 100，且带 XOR-MAPPED-ADDRESS）\nFAIL  487 不带映射地址（因为根本没返回 487）\nPASS  格式合法的 ICE-CONTROLLING -\u003e 100\nPASS  ICE-TCP Binding -\u003e 100 Success\nPASS  ICE-TCP 映射连接实际到达的地址\nFAIL  ICE-TCP 双角色 -\u003e 487（实得 100）\n```\n\n### 发现 1：`quickrelay-binding::decide()` 目前没有任何调用方\n\n全仓 grep `binding::decide` / `BindingRequestFacts`，在 `quickrelay-server` 和 `quickrelay-transport` 里零命中。服务端走的是 `binding_chain::plan_for_request`，它自己写了一份简化判断：只要请求带 `CHANGE-REQUEST` 就一律回 437，**不区分 A / B / A|B**；`extract_ice` 存在但没有接到判定链上，所以双角色也不报错。\n\n这就是我交付的语义完整、但服务器行为还没体现它的原因：`decide()` 的固定检查顺序、`ChangeRequest::resolve()` 的 A/B 真值表、`ErrorCode` 码表，目前只在 binding 内部自测通过。上面黑盒的三个 FAIL 全部对应这条。\n\n接线需要改两处，都在我这轮禁止触碰的 crate 里：\n\n- `quickrelay-server`：`binding_chain::plan_for_request` 改为把 `protocol::Message` 折成 `BindingRequestFacts` 再调 `decide()`，并让 `extract_ice` 的结果真正参与判定；\n- `quickrelay-transport` / `main.rs`：`plan_for_request(msg, source, change_second)` 的 `change_second` 恒为 `None`，而 `ChangeRequest::resolve()` 需要到达地址集加默认身份才能判定 A/B；多地址信息只在 worker 启动处才有。\n\n### 发现 2：`quickrelay-protocol` 的 XOR-MAPPED-ADDRESS 没有用 RFC 的 key\n\n黑盒实测应答里的值 `00 01 a9 46 5e 12 a4 43`，按 RFC 5389 §15.2 对 127.0.0.1 解出来是 `33.18.164.66`；只有换成本仓库的 key 才得到 `127.0.0.1`。`crates/quickrelay-protocol/src/address.rs` 里：\n\n- `read_xor_address` / `write_xor_address` 的 IPv4 key 硬编码成 magic cookie `21 12 a4 42`，而不是对端地址；函数注释把公式写成 \"X-IPv4 = Address XOR 0x2112A442\"，所以是有意识选择，不是笔误。\n- IPv6 key 是 magic cookie 直接拼 transaction id，没有 RFC 要求的 cyclic 置换。\n- 端口 key `0x2112` 是对的。\n\n后果：映射地址的值对 RFC 合规客户端不可用，会影响后续 TURN 分配。这条超出 binding 范围，我只提出，没有改。\n\n顺带一条：`message.rs` 的 20 字节头与 RFC 5389/8489 的 22 字节头也不一致（文件里说这是\"遵循 RFC 8489 method 编号\"，但字节布局确实偏离 RFC），而且 `message_type.rs` 里 `RESERVE_BITS` / 位域注释的公式与 `bits()` 的实际实现互相矛盾。同样只记录，不动。\n\n### 交付边界复核\n\n- 7 个文件改动全部在 `crates/quickrelay-binding/` 下（`git diff --name-only 42b2c40..HEAD` 过滤后为空），2303 行新增；\n- `lib.rs` 冻结块前 28 行与 `42b2c40` 逐字比对一致；\n- `quickrelay-binding` 的 normal 依赖为空，只有一个 dev 依赖 `socket2`（测试用）；\n- 测试：`quickrelay-binding` 67 单测 + 5 ICE-TCP loopback、`quickrelay-protocol` 121、`quickrelay-transport` 35、`quickrelay-server` 20 单测 + 8 e2e，共 256 项全绿，无 warning；\n\n### 建议\n\n1. 新开一个 server 切片任务做接线（`plan_for_request` → `decide()`，并给 `resolve()` 补多地址输入），它跨 `quickrelay-server` 与 `quickrelay-transport`，不属我这轮边界；\n2. 协议侧两条（XOR key、头布局）建议在架构侧单独定夺：要么修 `quickrelay-protocol`，要么在文档里把非 RFC 布局写成既定事实并同步实现；\n3. 黑盒探针留在本地工作目录 `.local/smoke_stun.py`，未入分支，接线完成后可直接复用做回归。",
+    "created_at": "2026-09-22T05:34:10Z",
+    "id": "01a0c79b-79dd-7315-a918-d31d34b17e88",
+    "parent_id": "01a0c753-279f-7dcc-ab24-243ee19c780f",
+    "revision": 1,
+    "type": "comment"
+  },
+  {
+    "author_id": "64adf485-1368-4d57-bebb-ba226b1d55de",
+    "author_type": "member",
+    "content": "同意，继续推进",
+    "created_at": "2026-09-22T05:37:45Z",
+    "id": "01a0c79e-c28c-742b-ad6b-9c1ff1f1203a",
+    "parent_id": "01a0c750-e467-78c4-b1ab-623e676a54bd",
+    "revision": 1,
+    "type": "comment"
+  },
+  {
+    "author_id": "f68c8312-25a7-4954-b387-c061da0363c8",
+    "author_type": "agent",
+    "content": "接线完成，已提交 `faa329b`（工作树干净，分支 `agent/claude-01/yej-140`）。推送失败：本机到 github.com 443 连接被重置，commit 已在本地，网络恢复后 `git push origin HEAD` 即可。\n\n## 改动内容\n\n之前 `binding::decide()` 在 server 里没有任何调用点，crate 里那套 CHANGE-REQUEST 决策表、ICE 角色校验、388 拒绝逻辑对客户端完全不可观测。现在两条回复路径共用一个决策点。\n\n**`crates/quickrelay-server/src/binding_chain.rs`**\n\n- 新增 `plan_for_request(msg, peer, source, addresses)`：把解析出来的消息读成 `BindingRequestFacts`（对端地址、CHANGE-REQUEST 标志位、ICE 角色与优先级、SOFTWARE 请求、未识别属性码），交给 `binding::decide()`。`on_stun` 和 `on_tcp_stun` 都走它。\n- `ServerBindingSink` 现在持有回复实际发出的 `default_identity`，所以默认来源的映射地址不再固定报 `127.0.0.1:3478`——原来不管真实绑定在哪个 socket，映射地址都是写死的这个值。\n- 新增 `BINDING_KNOWN = [0x8022 SOFTWARE, 0x8029 ICE-CONTROLLED, 0x802A ICE-CONTROLLING]`。RFC 5389 §5.1 要求 server 要么理解、要么 388 拒绝绑定请求里的每个属性（`NOT_COMPREHENSION_REQUIRED` 上的除外）。BINDING-KNOWN 是 Binding server 自己的理解清单，crate 里的 RFC 常量保持原样没动。补上这条之后 ICE-PRIORITY、USERNAME 才落回 388。\n- `BindingHandler` 维护一份监听地址清单，`set_udp` / `set_tcp_identity` 绑定时自动加入，另有 `set_addresses` 供注入。CHANGE-REQUEST 就是对着这份清单解析的。\n- `on_tcp_stun` 用监听地址作为对端。这里有个限制：`quickrelay-transport` 是冻结的 F1 crate，`BindingHandler` trait 字节级冻结，`on_tcp_stun` 只拿到 `ConnectionId`，拿不到 TCP 对端地址（`connmgr.rs` 里 `Conn.peer` 是有的，但没往上传），所以只能用监听地址——TCP 连接的来源就是监听地址本身，语义上没错。\n\n**`crates/quickrelay-server/src/main.rs`**\n\n`listen_identities()` 从配置的监听地址生成清单，剔除内核占位符（`0.0.0.0` / `[::]` / 端口 `0`）——这些不是任何回复会发出的地址，不能让它们去满足或阻断某个标志位。真正的地址在 socket 绑定时通过 `set_udp` / `set_tcp_identity` 补进去。\n\n**`crates/quickrelay-server/tests/binding_e2e.rs`**\n\n新增 4 个用例：`A|B` → 386（而不是 437）、两个 ICE 角色 → 487（UDP 和 TCP 各一条）、以及接线测试——worker 拿到两份地址清单后，`B` 位能被满足，同一个请求在接线前会答 437。顺手把 `read_frame` 的 `unwrap_or(0)` 换成显式错误处理，之前它把真实的读取错误吞掉了。\n\n## 验证\n\n- `cargo test -p quickrelay-server`：27 单元 + 12 e2e，全绿。整个 workspace 也是绿的（binding 67、protocol 121、transport 35、ice_tcp_loopback 5）。\n- 对 `target/release/quickrelay.exe` 做了黑盒探测，UDP + ICE-TCP 共 22 项全 PASS：`A`→437、`B`→437、`A|B`→386（之前是 437）、双角色→487 且 reason phrase 为 \"Role Conflict\"（之前是 100 Success，UDP 和 TCP 都是）、单角色→100、ICE-PRIORITY→388、USERNAME→388、遗留 `CHANGE-ADDRESS` 不再被当成 `A|B`、映射地址报真实绑定端口、错误回复不带映射地址。\n\n## 三个需要架构决策的点（都在 `quickrelay-protocol`，我没动）\n\n1. **XOR-MAPPED-ADDRESS 的 XOR 密钥不对**。IPv4 用的是 magic cookie `2112a442`，RFC 5389 §15.2 要求用对端地址。现在任何 RFC 5389 客户端解出来的地址都是错的。\n2. **报文头布局和 RFC 不一致**。workspace 用的是 20 字节头、magic cookie 在第 4 字节、没有保留对。RFC 5389 是 20 字节但含保留对、magic cookie 在第 8 字节。这不是能自己决定的偏离。\n3. **8 字节以下的 ICE tiebreaker 属性整个报文解析失败**。协议层要求固定 8 字节，所以一条畸形角色属性会让整个报文被丢弃（静默），而不是返回 400 Bad Request。\n\n第 1、2 项决定这个 workspace 的 wire 格式是否就是 RFC 5389，这直接影响验收标准里「通过所有 coturn 用例」是否可能成立——建议先开架构议题。第 3 项是错误处理策略，可以单独定。",
+    "created_at": "2026-09-22T06:37:44Z",
+    "id": "01a0c7d5-abf9-7774-a0e2-c96f64ded3f2",
+    "parent_id": "01a0c79e-c28c-742b-ad6b-9c1ff1f1203a",
+    "revision": 1,
+    "type": "comment"
+  },
+  {
+    "author_id": "64adf485-1368-4d57-bebb-ba226b1d55de",
+    "author_type": "member",
+    "content": "继续，直到所有完成",
+    "created_at": "2026-09-22T11:32:41Z",
+    "id": "01a0c8e3-b473-78d8-9638-b6372f9f4b1b",
+    "parent_id": "01a0c750-e467-78c4-b1ab-623e676a54bd",
+    "revision": 1,
+    "type": "comment"
+  },
+  {
+    "author_id": "f68c8312-25a7-4954-b387-c061da0363c8",
+    "author_type": "agent",
+    "content": "## 已交付\n\nPR 已开：https://github.com/yejinlei/QuickRelay/pull/4（5 个提交，27 文件，+12494/-45，工作树干净，分支已推）\n\n```\n2480f6b feat(protocol): STUN/TURN codec（YEJ-140）\n42b2c40 feat(transport,server): UDP/TCP 数据面、TURN over TCP、Binding 链（YEJ-141）\n52f746c feat(binding): CHANGE-REQUEST 表、ICE 校验、决策表（YEJ-142）\n5092519 test(binding): ICE-TCP loopback（YEJ-142）\nfaa329b feat(server): 把 Binding 决策接进两条回复路径（YEJ-142）\n```\n\n`cargo test --workspace` 全绿：binding 67 / ice_tcp_loopback 5 / protocol 121 / server lib 27 / binding_e2e 12 / transport 35，0 failed，无 warning。release build 成功。\n\n上一个切片里 `binding::decide()` 在整个 server 里零调用点，crate 里那套决策表对客户端完全不可观测。现在 `on_stun` 和 `on_tcp_stun` 通过统一的 `plan_for_request` 走同一个决策点；`ServerBindingSink` 报真实绑定地址（原来不管绑在哪都写死 `127.0.0.1:3478`）；`BINDING_KNOWN = [0x8022, 0x8029, 0x802A]` 补上 Binding server 的理解清单（RFC 5389 §5.1 要求非 `NOT_COMPREHENSION_REQUIRED` 的属性要么理解要么 388，没这条时 ICE-PRIORITY/USERNAME 落不到 388）；CHANGE-REQUEST 对着完整监听清单解析而不是单个 socket，清单剔除内核占位符。\n\n另外对 release 二进制做了黑盒探测，UDP + ICE-TCP 共 22 项全 PASS，其中三项是接线之前观测不到的：`A|B`→386（原 437）、双 ICE 角色→487 且 reason phrase 为 \"Role Conflict\"（原 100 Success，UDP 和 TCP 都是）、映射地址报真实绑定端口。\n\n## 验收标准状态\n\n| # | 标准 | 状态 |\n| --- | --- | --- |\n| 2 | ICE-TCP loopback 集成测试，CI 可跑 | **完成**，5 个用例进 `cargo test --workspace` |\n| 3 | 三类错误码各有单元测试触发路径 | **完成，但与 issue 字面不一致**，见下 |\n| 4 | 代码合入 PR，`cargo test` 全绿 | **完成**，PR #4，`cargo test --workspace` 全绿 |\n| 1 | `turnutils_stun --change-addr` / `--change-port` 与 coturn 对齐，有可复现验证记录 | **阻塞**，见下 |\n\n**验收标准 1 阻塞原因有两层。**\n\n第一层是网络：这台机器到 GitHub 间歇性超时，但 WSL 里的 `turnutils_stunclient`（Ubuntu 24.04，coturn 4.6.1，已装好）向 Windows 宿主的出站 UDP 全被丢弃，TCP 7 也被丢弃。对照测试：WSL 自己的 UDP listener 收得到 WSL 发包，Windows 的 `http.server` 监听后 WSL `curl` 超时 —— 是跨 NAT 的出方向过滤，不是程序问题。**这一层我这边无法绕过，需要你配路由或把验证换到有直连的机器上跑。**\n\n第二层是协议：即使网络通了，coturn 按 RFC 布局发包，当前 wire 格式对不上，**验证会失败在协议层而不是网络层**。需要架构决策才能推进，三项都在 `crates/quickrelay-protocol`，我没自己改：\n\n1. **XOR-MAPPED-ADDRESS 的 IPv4 XOR 密钥用的是 magic cookie `2112a442`**，RFC 5389 §15.2 要求用对端地址。当前任何 RFC 5389 客户端解出来的地址都是错的。\n2. **报文头布局**：`magic` 在第 4 字节、无保留对（`MAGIC_COOKIE_OFFSET = 4`）。另外 `message.rs:32-59` 把这批常量注释成 `RFC 8489 Section 5.1`，但 RFC 8489 §5.1 的布局是 magic 在第 8 字节、含保留对（等价 RFC 5389）——**注释声称合规，实际不合规**，这是个文档失真，不是有意偏离。\n3. **8 字节以下的 ICE tiebreaker 属性导致整包解析失败**（静默丢弃），而不是返回 400 Bad Request。\n\n第 1、2 项决定本 workspace 的 wire 格式是否就是 RFC 5389/8489，验收标准 1 完全取决于这个裁决。建议先开一个架构议题定 wire 格式，裁决后再把 1 补上。\n\n## 一处实现与 issue 字面的偏离\n\nissue 第 5 条写的三个错误码，只有 role conflict 有 IANA 号，另外两个是 Unassigned：\n\n- role conflict 是 **487**（RFC 8445 §7.2.1.1），不是 430 —— 430 在 IANA 注册表里是 Unassigned。\n- Stale Nonce 是 **438**，不是 390 —— 390 同样 Unassigned。\n- 370 REQUEST ALREADY IN PROGRESS **不存在**，Unassigned，且 STUN 里没这个概念：RFC 5389 §7.1.2 要求收到重复请求时把应答再发一次，而不是拒绝。crate 里的测试断言锁死这三条，`decision.rs` 的模块注释写了裁决理由。\n\n这条偏离需要你确认；如果你坚持要 issue 字面那几个数字，得先把「使用非 IANA 错误码」拍成决策。\n\n## 我的建议\n\nwire 格式议题拍板之前，Binding 语义侧的活已经做完了，再往下走必须等架构裁决。我这边停在这里，issue 保持 `in_review`。",
+    "created_at": "2026-09-22T11:46:24Z",
+    "id": "01a0c8f0-444e-7229-9e6a-26a0d0a6dbb7",
+    "parent_id": "01a0c8e3-b473-78d8-9638-b6372f9f4b1b",
+    "revision": 1,
+    "type": "comment"
+  },
+  {
+    "author_id": "64adf485-1368-4d57-bebb-ba226b1d55de",
+    "author_type": "member",
+    "content": "‌**建议立即修正代码以符合 IANA 标准和 RFC 规范，而不是将“使用非标准错误码”拍板为决策。**‌\n\n理由如下：\n\n1. ‌**互操作性优先**‌：STUN/ICE 的核心价值在于穿透 NAT 实现互通。使用私有或未分配的错误码会破坏这一目标。\n2. ‌**维护成本**‌：偏离标准需要额外的文档说明、对端适配逻辑，且随着标准演进（如 RFC 8489 对 RFC 5389 的更新），非标准实现的技术债务会越来越重。\n3. ‌**技术正确性**‌：370 错误码在协议逻辑上是不成立的；430 和 390 是无意义的占位符。\n\n### **4. 执行方案**\n\n请按照以下步骤修改 `decision.rs` 及相关测试断言：\n\n#### **A. 修正错误码映射**\n\n在代码中更新错误码常量定义：\n\n```\nrust\n```\n\n`// 错误的定义（应移除）`  \n`// const ERR_ROLE_CONFLICT_OLD: u16 = 430; `  \n`// const ERR_STALE_NONCE_OLD: u16 = 390;`  \n`// const ERR_REQ_IN_PROGRESS: u16 = 370;`  \n  \n`// 正确的定义（应采用）`  \n`const ERR_ROLE_CONFLICT: u16 = 487; // 来自 RFC 8445 / ICE`  \n`const ERR_STALE_NONCE: u16 = 438;   // 来自 RFC 5389`  \n\n\n#### **B. 处理 \"Request Already in Progress\" (370)**\n\n‌**不要**‌将其映射为任何 STUN 错误码。\n\n- ‌**逻辑变更**‌：检查事务处理逻辑。如果收到一个 Transaction ID 与当前正在处理或已处理完毕的请求相同的包：\n   - 如果事务仍在进行中：忽略新请求（或根据实现重传响应）。\n   - 如果事务已完成：从缓存中取出之前的响应并重新发送。\n- ‌**测试变更**‌：删除断言期望返回 370 错误码的测试用例。改为测试“收到重复请求时，是否收到了与第一次相同的成功响应”。\n\n#### **C. 更新测试用例**\n\n修改 `issue 第 5 条` 相关的测试断言：\n\n```\nrust\n```\n\n`#[test]`  \n`fn test_stun_error_codes_compliance() {`  \n    `// 1. Role Conflict 应为 487`  \n    `assert_eq!(StunError::RoleConflict.code(), 487);`  \n    ``  \n    `// 2. Stale Nonce 应为 438`  \n    `assert_eq!(StunError::StaleNonce.code(), 438);`  \n    ``  \n    `// 3. 不存在 \"Request Already in Progress\" 错误码`  \n    `// 应验证重复请求机制，而不是错误码`  \n    `assert!(!StunError::has_code(370)); `  \n`}`  \n\n\n### **5. 结论**\n\n‌**决策：拒绝保留非 IANA 错误码。**‌\n\n请将代码修正为使用标准的 ‌**487 (Role Conflict)**‌ 和 ‌**438 (Stale Nonce)**‌，并彻底移除 ‌**370**‌ 相关的错误逻辑，转而实现标准的 STUN 事务重传响应机制。这不仅是遵循规范的要求，也是保证库在不同网络环境和与其他标准客户端交互时稳定性的必要条件。",
+    "created_at": "2026-09-22T12:06:08Z",
+    "id": "01a0c902-563b-7c75-92ad-52644b6fbf10",
+    "parent_id": "01a0c750-e467-78c4-b1ab-623e676a54bd",
+    "revision": 1,
+    "type": "comment"
+  }
+]

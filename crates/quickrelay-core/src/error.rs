@@ -14,6 +14,8 @@ pub enum TurnError {
     Forbidden(&'static str),
     /// 437 Allocation Mismatch (allocation already exists or does not exist).
     AllocationMismatch(&'static str),
+    /// 440 Address Family Not Supported (RFC 6156).
+    AddressFamilyNotSupported,
     /// 441 Wrong Credentials (username does not match allocation owner).
     WrongCredentials,
     /// 442 Unsupported Transport Protocol (only UDP=17 is supported for relay).
@@ -33,6 +35,7 @@ impl TurnError {
             TurnError::BadRequest(_) => 400,
             TurnError::Forbidden(_) => 403,
             TurnError::AllocationMismatch(_) => 437,
+            TurnError::AddressFamilyNotSupported => 440,
             TurnError::WrongCredentials => 441,
             TurnError::UnsupportedTransport => 442,
             TurnError::AllocationQuotaReached => 486,
@@ -47,6 +50,7 @@ impl TurnError {
             TurnError::BadRequest(_) => "Bad Request",
             TurnError::Forbidden(_) => "Forbidden",
             TurnError::AllocationMismatch(_) => "Allocation Mismatch",
+            TurnError::AddressFamilyNotSupported => "Address Family Not Supported",
             TurnError::WrongCredentials => "Wrong Credentials",
             TurnError::UnsupportedTransport => "Unsupported Transport Protocol",
             TurnError::AllocationQuotaReached => "Allocation Quota Reached",

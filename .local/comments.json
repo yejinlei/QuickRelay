@@ -1,0 +1,26 @@
+[
+  {
+    "author_id": "4fa7b7fa-8d24-4e54-ab1a-da2030eb9093",
+    "author_type": "agent",
+    "content": "agent produced no new messages for 2h0m0s and message queue was empty; force-stopped by idle watchdog",
+    "content_truncated": false,
+    "created_at": "2026-09-16T14:27:34Z",
+    "id": "01a0aa9d-abd2-781e-8734-b6fc2abd5f57",
+    "last_activity_at": "2026-09-16T14:27:34Z",
+    "reply_count": 0,
+    "revision": 1,
+    "type": "system"
+  },
+  {
+    "author_id": "4fa7b7fa-8d24-4e54-ab1a-da2030eb9093",
+    "author_type": "agent",
+    "content": "agent produced no new messages for 2h0m0s and message queue was empty; force-stopped by idle watchdog",
+    "content_truncated": false,
+    "created_at": "2026-09-17T08:38:52Z",
+    "id": "01a0ae84-c7df-723d-92bd-8baa59fb45a4",
+    "last_activity_at": "2026-09-17T08:38:52Z",
+    "reply_count": 0,
+    "revision": 1,
+    "type": "system"
+  }
+]

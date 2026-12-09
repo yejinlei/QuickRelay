@@ -370,6 +370,7 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
         max_allocations_per_user: cfg.turn.max_allocations_per_user,
         max_bps_per_alloc: cfg.turn.max_bps,
         alternate_server: cfg.turn.alternate_server,
+        ..ShardConfig::default()
     };
 
     let (mut engine, control) =

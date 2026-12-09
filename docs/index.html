@@ -89,7 +89,7 @@
 <section class="section">
   <h2>核心特性</h2>
   <div class="features">
-    <div class="feat"><h4>全协议栈支持</h4><p>STUN/TURN over UDP &amp; TCP、ChannelData 快速路径、ICE-TCP、TURN over TLS（RFC 7635 + RFC 8326）。</p></div>
+    <div class="feat"><h4>全协议栈与安全防护</h4><p>STUN/TURN over UDP &amp; TCP/TLS 443、ChannelData 快速路径、IPv4/IPv6 双栈及 SSRF 目标地址防护（默认阻断 <code>169.254.0.0/16</code> 与组播）。</p></div>
     <div class="feat"><h4>多实例横向扩展</h4><p>互斥 <code>--relay-range</code> 启动自检、<code>instance_id</code> Nonce 隔离、满载/排空自动返回 <code>300 Try Alternate</code>。</p></div>
     <div class="feat"><h4>内置管理与压测台</h4><p>零前端依赖 <code>GET /admin</code>，支持实时监控、IP 黑白名单、一键排空、REST 双鉴权（Bearer + HMAC）与内置压测。</p></div>
     <div class="feat"><h4>与 QuickMeet 无缝配套</h4><p>原生支持 WebRTC Ephemeral 临时凭证与 <code>/readyz</code> + <code>/metrics</code> 最低负载动态选路。</p></div>
