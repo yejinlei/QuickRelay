@@ -15,3 +15,5 @@ Thumbs.db
 *.log
 coverage/
 bench-results/
+
+.local/
