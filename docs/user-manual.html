@@ -83,10 +83,11 @@ cargo test --workspace
 # Release 模式 Allocate P99 时延与本机 ffmpeg H.264 RTP 中继实测
 cargo test --release -p quickrelay-server --test perf_and_ffmpeg -- --nocapture</code></pre>
 
-  <h2>6. Grafana 监控大盘与一键联调</h2>
+  <h2>6. Grafana 监控大盘、一键联调与 WireGuard 代理</h2>
   <ul>
     <li><strong>Grafana 模板</strong>：直接导入仓库中的 <code>monitoring/grafana-dashboard.json</code>，聚合多实例活跃 Allocation、C2P/P2C 吞吐与丢包率。</li>
     <li><strong>一键联调脚本</strong>：Windows 下运行 <code>.\scripts\start-stack.ps1</code> 同时拉起 QuickRelay（TURN + <code>/admin</code>）与 QuickMeet 信令服务。</li>
+    <li><strong>WireGuard 穿透代理（<code>wg-turn-proxy</code>）</strong>：运行 <code>cargo run --release --bin wg_turn_proxy -- --turn-server 192.168.0.10:3478 --username alice --password pass --listen 127.0.0.1:51821 --peer-relay &lt;peer_relay&gt;</code>，将 WireGuard Endpoint 指向 <code>127.0.0.1:51821</code>（建议 MTU 1380）即可通过 QuickRelay <code>ChannelData</code> 实现对称 NAT 穿透中继。</li>
   </ul>
 </main>
 </body>
