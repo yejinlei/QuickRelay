@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuickRelay × WireGuard NAT 穿透与中继指南</title>
+<style>
+  :root { --bg:#070d1a; --surface:#0f172a; --card:#162033; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --border:#1e293b; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  body { background:var(--bg); color:var(--text); line-height:1.75; }
+  nav { display:flex; justify-content:space-between; align-items:center; max-width:960px; margin:0 auto; padding:20px 24px; border-bottom:1px solid var(--border); }
+  nav a { color:var(--muted); text-decoration:none; margin-left:18px; font-size:14px; }
+  nav a:hover, nav a.active { color:var(--accent); font-weight:600; }
+  main { max-width:960px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:32px; margin-bottom:10px; }
+  .lead { color:var(--muted); margin-bottom:28px; }
+  h2 { font-size:21px; color:var(--accent); margin:32px 0 12px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+  p, li { color:#cbd5e1; margin-bottom:10px; }
+  ul { padding-left:22px; }
+  pre { background:#020617; border:1px solid var(--border); border-radius:10px; padding:15px; overflow:auto; margin:10px 0 18px; font-size:13px; color:#e2e8f0; }
+  code { background:#1e293b; padding:2px 6px; border-radius:4px; font-size:13px; }
+  pre code { background:none; padding:0; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
+  <div>
+    <a href="index.html">主页</a>
+    <a href="demo.html">测试 Demo</a>
+    <a class="active" href="wireguard.html">WireGuard 指南</a>
+    <a href="user-manual.html">用户手册</a>
+    <a href="architecture-manual.html">架构手册</a>
+  </div>
+</nav>
+<main>
+  <h1>WireGuard 如何使用 QuickRelay 实现 NAT 穿透与中继</h1>
+  <p class="lead">使用内置的 <code>wg_turn_proxy</code> 工具，将 QuickRelay 作为私有 WireGuard DERP/TURN 中继节点，仅增加 4 字节 ChannelData 包头即可穿透对称 NAT。</p>
+
+  <h2>1. 工作原理</h2>
+  <pre><code>WireGuard (节点 A, MTU=1380)
+   │  裸 UDP → 127.0.0.1:51821
+   ▼
+wg_turn_proxy (节点 A) ──(TURN ChannelData +4B)──► QuickRelay (公网/内网中继)
+                                                         │
+wg_turn_proxy (节点 B) ◄──(TURN ChannelData +4B)─────────┘
+   │  解包还原裸 UDP
+   ▼
+WireGuard (节点 B, MTU=1380)</code></pre>
+
+  <h2>2. 第一步：启动 QuickRelay 服务端</h2>
+  <pre><code># 在有公网或双方可达 IP 的服务器上启动 QuickRelay
+cargo build --release --bin quickrelay --bin wg_turn_proxy
+./target/release/quickrelay --config config.example.toml</code></pre>
+  <p>确保 <code>config.example.toml</code> 中已配置 <code>[auth]</code> 静态用户（如 <code>users = ["alice:pass123"]</code>）及正确的 <code>turn.relay_ip</code>。</p>
+
+  <h2>3. 第二步：在 WireGuard 节点启动 wg_turn_proxy</h2>
+  <pre><code># 在节点 A 上运行，将本机 127.0.0.1:51821 映射为 TURN ChannelData 通道
+./target/release/wg_turn_proxy \
+  --turn-server &lt;QuickRelay_IP&gt;:3478 \
+  --username alice \
+  --password pass123 \
+  --listen 127.0.0.1:51821 \
+  --peer-relay &lt;节点B分配到的_relay_IP:Port&gt;</code></pre>
+  <p>启动后终端会打印本节点分配到的 <code>allocated_relay=&lt;IP:Port&gt;</code>，将其填给对端节点的 <code>--peer-relay</code> 即可。</p>
+
+  <h2>4. 第三步：配置 WireGuard（wg0.conf）</h2>
+  <pre><code>[Interface]
+PrivateKey = &lt;本端私钥&gt;
+Address = 10.66.0.1/24
+MTU = 1380
+
+[Peer]
+PublicKey = &lt;对端公钥&gt;
+AllowedIPs = 10.66.0.2/32
+Endpoint = 127.0.0.1:51821
+PersistentKeepalive = 25</code></pre>
+
+  <h2>5. 关键调优建议</h2>
+  <ul>
+    <li><strong>MTU 设为 1380</strong>：WireGuard 默认 MTU 为 1420，走 TURN ChannelData（+4 字节）时调低至 1380 可彻底避免外层 UDP 分片。</li>
+    <li><strong>开启 PersistentKeepalive = 25</strong>：确保 NAT 映射与 TURN 权限持续保活（<code>wg_turn_proxy</code> 内部也会每 240 秒自动发送 <code>Refresh</code>）。</li>
+    <li><strong>生产安全</strong>：建议配合 QuickRelay 的 <code>static_auth_secret</code>（Ephemeral 临时凭证）与 <code>/api/v1/acl</code> IP 白名单使用。</li>
+  </ul>
+</main>
+</body>
+</html>
