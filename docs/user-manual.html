@@ -77,11 +77,17 @@ cargo build --release --bin quickrelay
   <pre><code>docker-compose -f docker-compose.multi-instance.yml up -d --build</code></pre>
 
   <h2>5. 运行全量测试与 ffmpeg 媒体中继验证</h2>
-  <pre><code># 全量 309 项单元与集成测试
+  <pre><code># 全量 310+ 项单元与集成测试
 cargo test --workspace
 
 # Release 模式 Allocate P99 时延与本机 ffmpeg H.264 RTP 中继实测
 cargo test --release -p quickrelay-server --test perf_and_ffmpeg -- --nocapture</code></pre>
+
+  <h2>6. Grafana 监控大盘与一键联调</h2>
+  <ul>
+    <li><strong>Grafana 模板</strong>：直接导入仓库中的 <code>monitoring/grafana-dashboard.json</code>，聚合多实例活跃 Allocation、C2P/P2C 吞吐与丢包率。</li>
+    <li><strong>一键联调脚本</strong>：Windows 下运行 <code>.\scripts\start-stack.ps1</code> 同时拉起 QuickRelay（TURN + <code>/admin</code>）与 QuickMeet 信令服务。</li>
+  </ul>
 </main>
 </body>
 </html>
