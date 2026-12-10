@@ -78,7 +78,8 @@ fn start_worker(config: WorkerConfig) -> (quickrelay_transport::worker::WorkerWa
     // Each path answers as the address it actually leaves from: a UDP reply
     // from the datagram socket, a TCP reply from the listener. The listen list
     // is what a CHANGE-REQUEST is resolved against, so it must name both.
-    worker.handler_mut().set_udp(reply_socket(udp).unwrap());
+    let sender = worker.clone_udp().unwrap().unwrap();
+    worker.handler_mut().set_udp(sender);
     worker.handler_mut().set_tcp_identity(binding_chain_identity(tcp));
     worker.handler_mut().set_addresses(vec![
         binding_chain_identity(udp),
@@ -321,7 +322,8 @@ fn a_change_request_against_a_second_listener_is_honored() {
     let udp = worker.udp_local_addr().unwrap();
     worker.new_tcp(listening).unwrap();
     let tcp = worker.listener_local_addr().unwrap();
-    worker.handler_mut().set_udp(reply_socket(udp).unwrap());
+    let sender = worker.clone_udp().unwrap().unwrap();
+    worker.handler_mut().set_udp(sender);
     worker.handler_mut().set_tcp_identity(binding_chain_identity(tcp));
     let other = SocketAddr::new(tcp.ip(), udp.port());
     worker.handler_mut().set_addresses(vec![

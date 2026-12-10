@@ -199,8 +199,11 @@ fn start_worker(
         None
     };
     if let Some(udp) = udp_addr {
-        match binding_chain::reply_socket(udp) {
-            Ok(sender) => worker.handler_mut().set_udp(sender),
+        match worker.clone_udp() {
+            Ok(Some(sender)) => worker.handler_mut().set_udp(sender),
+            Ok(None) => tracing::warn!(
+                "worker {index}: no reply sender on {udp}; datagrams will be dropped"
+            ),
             Err(e) => tracing::warn!(
                 "worker {index}: no reply sender on {udp}: {e}; datagrams will be dropped"
             ),

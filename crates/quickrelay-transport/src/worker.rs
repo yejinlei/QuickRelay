@@ -242,6 +242,19 @@ where
         self.udp.as_ref().and_then(|s| s.local_addr().ok())
     }
 
+    /// Duplicate the worker's UDP socket handle for sending replies without
+    /// binding a second `SO_REUSEPORT` socket (which on Linux would steal half
+    /// of incoming packets).
+    pub fn clone_udp(&self) -> std::io::Result<Option<std::net::UdpSocket>> {
+        match self.udp.as_ref() {
+            Some(s) => {
+                let cloned = socket2::SockRef::from(s).try_clone()?;
+                Ok(Some(cloned.into()))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// The address the listener is bound to. A reply on a control connection
     /// leaves from this address, not from the UDP sender's, so a handler must
     /// learn it from here.
