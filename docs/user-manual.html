@@ -24,6 +24,11 @@
   table { width:100%; border-collapse:collapse; margin:14px 0 22px; font-size:14px; }
   th, td { border:1px solid var(--border); padding:10px 12px; text-align:left; }
   th { background:var(--card); color:var(--accent); }
+  .scenarios { display:grid; grid-template-columns:1fr; gap:16px; margin-top:16px; }
+  .sc-card { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:18px 20px; }
+  .sc-card h3 { margin:0 0 8px; color:var(--accent); font-size:17px; }
+  .sc-card p { margin-bottom:8px; font-size:14px; }
+  .sc-card pre { margin:8px 0 0; }
 </style>
 </head>
 <body>
@@ -31,6 +36,8 @@
   <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
   <div>
     <a href="index.html">主页</a>
+    <a href="demo.html">测试 Demo</a>
+    <a href="wireguard.html">WireGuard 指南</a>
     <a class="active" href="user-manual.html">用户手册</a>
     <a href="architecture-manual.html">架构手册</a>
   </div>
@@ -89,6 +96,45 @@ cargo test --release -p quickrelay-server --test perf_and_ffmpeg -- --nocapture<
     <li><strong>一键联调脚本</strong>：Windows 下运行 <code>.\scripts\start-stack.ps1</code> 同时拉起 QuickRelay（TURN + <code>/admin</code>）与 QuickMeet 信令服务。</li>
     <li><strong>WireGuard 穿透代理（<code>wg-turn-proxy</code>）</strong>：运行 <code>cargo run --release --bin wg_turn_proxy -- --turn-server 192.168.0.10:3478 --username alice --password pass --listen 127.0.0.1:51821 --peer-relay &lt;peer_relay&gt;</code>，将 WireGuard Endpoint 指向 <code>127.0.0.1:51821</code>（建议 MTU 1380）即可通过 QuickRelay <code>ChannelData</code> 实现对称 NAT 穿透中继。</li>
   </ul>
+
+  <h2>7. 典型应用场景与落地方案</h2>
+  <div class="scenarios">
+    <div class="sc-card">
+      <h3>场景一：政企私有化视频会议 NAT 穿透底座（配套 QuickMeet）</h3>
+      <p><strong>适用痛点</strong>：跨园区、分支机构或居家办公接入私有化 SFU 时，受多层对称 NAT 阻隔导致音视频黑屏，且合规上不能使用公网第三方 TURN 或 GPL 传染组件。</p>
+      <p><strong>落地方案</strong>：部署多台 QuickRelay 实例并开启 <code>static_auth_secret</code>；由 QuickMeet 信令层根据各实例 <code>/readyz</code> 与 <code>/metrics</code> 动态挑选最低负载节点并下发临时 Ephemeral 凭证，Allocate UDP P99 &lt; 1 ms，全程无单点代理瓶颈。</p>
+    </div>
+
+    <div class="sc-card">
+      <h3>场景二：严格企业防火墙 443 / TCP + TLS 穿透</h3>
+      <p><strong>适用痛点</strong>：医院、银行、大型国企内网全面封禁 UDP 流量，仅放行对外 TCP 443 端口。</p>
+      <p><strong>落地方案</strong>：开启 QuickRelay 的 TLS 监听（RFC 7635 / RFC 8326），客户端配置 <code>turns:relay.corp.local:443?transport=tcp</code>，并支持运行期 <code>TlsReloader</code> 证书无损热更新：</p>
+      <pre><code>[tls]
+enabled = true
+tls_listening_port = 443
+tls_min_version = "1.3"
+cert_path = "/etc/quickrelay/fullchain.pem"
+key_path = "/etc/quickrelay/privkey.pem"</code></pre>
+    </div>
+
+    <div class="sc-card">
+      <h3>场景三：WireGuard 异地组网私有中继（类 Tailscale DERP）</h3>
+      <p><strong>适用痛点</strong>：两端均处于 4G/5G CGNAT 或小区宽带对称 NAT 后，原生 WireGuard 无法建立直连握手。</p>
+      <p><strong>落地方案</strong>：使用内置 <code>wg_turn_proxy</code> 将本机 WireGuard UDP 流量封装为仅 +4 字节开销的 TURN <code>ChannelData</code> 零拷贝中继（详见 <a href="wireguard.html" style="color:var(--accent);">WireGuard 穿透指南</a>）。</p>
+    </div>
+
+    <div class="sc-card">
+      <h3>场景四：无人机 / 工业机器人 / 车载设备 4G/5G 实时视频与视觉回传</h3>
+      <p><strong>适用痛点</strong>：户外巡检设备通过蜂窝网络回传高清 RTP 视频流用于边缘机器视觉（CV）推理，无固定公网 IP 且要求极低抖动。</p>
+      <p><strong>落地方案</strong>：巡检终端经 QuickRelay <code>ChannelData</code> 快速路径直推内网媒体与 AI 视觉中心；同时开启内置 SSRF 防护（默认拦截 <code>169.254.0.0/16</code> 等敏感网段）与 <code>/api/v1/acl</code> IP 白名单防止外部滥用。</p>
+    </div>
+
+    <div class="sc-card">
+      <h3>场景五：大规模集群无损在线扩缩容与灰度维护</h3>
+      <p><strong>适用痛点</strong>：业务高峰需临时扩容，或夜间升级单台 TURN 节点时不能掐断正在进行的音视频会议。</p>
+      <p><strong>落地方案</strong>：在 <code>/admin</code> 控制台一键点击「进入排空」（<code>POST /api/v1/drain</code>），该实例 <code>/readyz</code> 立即返回 <code>503</code> 摘除新流量，并发来新 <code>Allocate</code> 时自动返回 <code>300 Try Alternate</code> 引导至备用实例，待存量会话自然结束后平滑下线。</p>
+    </div>
+  </div>
 </main>
 </body>
 </html>
