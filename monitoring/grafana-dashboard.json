@@ -1,0 +1,32 @@
+{
+  "title": "QuickRelay + QuickMeet Unified RTC Observability",
+  "uid": "quickrelay-quickmeet-rtc",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "QuickRelay Active Allocations (by Instance)",
+      "targets": [{ "expr": "quickrelay_active_allocations" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "QuickRelay Relayed Throughput (Mbps)",
+      "targets": [
+        { "expr": "rate(quickrelay_relayed_bytes_c2p_total[1m]) * 8 / 1000000", "legendFormat": "{{instance}} C2P" },
+        { "expr": "rate(quickrelay_relayed_bytes_p2c_total[1m]) * 8 / 1000000", "legendFormat": "{{instance}} P2C" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "QuickRelay Dropped Packets & Allocate Errors",
+      "targets": [
+        { "expr": "rate(quickrelay_dropped_packets_total[1m])", "legendFormat": "{{instance}} dropped" },
+        { "expr": "rate(quickrelay_allocate_errors_total[1m])", "legendFormat": "{{instance}} alloc_err" }
+      ]
+    }
+  ]
+}

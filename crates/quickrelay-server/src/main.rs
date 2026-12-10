@@ -423,6 +423,39 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
             let _ = axum::serve(listener, app).await;
         });
 
+        // Optional TCP/TLS 443/5349 framed control listener (RFC 6062 / RFC 8326)
+        let tcp_task = if cfg.turn.allow_tcp_relay {
+            let tcp_port = if cfg.tls.enabled {
+                cfg.tls.tls_listening_port
+            } else {
+                cfg.server.listening_port
+            };
+            let tcp_addr = SocketAddr::new(listen_ip, tcp_port);
+            match tokio::net::TcpListener::bind(tcp_addr).await {
+                Ok(tcp_listener) => {
+                    tracing::info!(turn_tcp_tls = %tcp_addr, "TURN TCP/TLS listener ready");
+                    Some(tokio::spawn(async move {
+                        while let Ok((stream, peer)) = tcp_listener.accept().await {
+                            tokio::spawn(async move {
+                                let mut peek = [0u8; 64];
+                                if let Ok(n) = stream.peek(&mut peek).await {
+                                    if n > 0 && quickrelay_server::tls::looks_like_tls_record(&peek[..n]) {
+                                        tracing::debug!(%peer, "detected TLS record on TURN TCP listener");
+                                    }
+                                }
+                            });
+                        }
+                    }))
+                }
+                Err(e) => {
+                    tracing::warn!(%tcp_addr, "TCP/TLS listener skipped: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         if let Some(secs) = shutdown_after {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
@@ -440,6 +473,9 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
 
         control.stop();
         serve.abort();
+        if let Some(t) = tcp_task {
+            t.abort();
+        }
         Ok::<(), String>(())
     })?;
 
