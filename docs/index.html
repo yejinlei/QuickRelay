@@ -71,18 +71,24 @@
 </section>
 
 <section class="section">
-  <h2>核心文档</h2>
+  <h2>核心文档与在线演示</h2>
   <div class="manuals">
+    <a class="manual-card" href="demo.html">
+      <div class="tag">Interactive Demo</div>
+      <h3>在线测试 Demo</h3>
+      <p>直接通过浏览器 WebRTC 探测 STUN (<code>srflx</code>) / TURN (<code>relay</code>) 候选收集耗时，并一键连接本机 <code>/admin</code> 管理与性能压测台。</p>
+      <span class="go">打开测试 Demo →</span>
+    </a>
     <a class="manual-card" href="user-manual.html">
       <div class="tag">User Manual</div>
       <h3>用户手册</h3>
-      <p>包含快速构建、<code>--config</code> 统一启动、TOML 参数详解、内置 <code>/admin</code> 管理与性能测试页、IP 接入控制、优雅排空（Drain）以及多实例 Docker Compose 部署指南。</p>
+      <p>包含快速构建、<code>--config</code> 统一启动、内置 <code>/admin</code>、IP 接入控制、优雅排空、多实例 Docker Compose、Grafana 大盘及 <code>wg_turn_proxy</code> WireGuard 代理指南。</p>
       <span class="go">进入用户手册 →</span>
     </a>
     <a class="manual-card" href="architecture-manual.html">
       <div class="tag">Architecture Manual</div>
       <h3>架构手册</h3>
-      <p>深入解析双区线程模型、8-Crate 工作区拓扑与冻结边界、无锁 <code>AllocShard</code> 状态机、<code>ChannelData</code> 零堆分配热路径、多实例横向扩展（<code>300 Try Alternate</code>）与 TLS 组合设计。</p>
+      <p>深入解析双区线程模型、8-Crate 工作区拓扑、无锁 <code>AllocShard</code> 状态机、<code>ChannelData</code> 零堆分配热路径、多实例横向扩展与 TLS 组合设计。</p>
       <span class="go">进入架构手册 →</span>
     </a>
   </div>
