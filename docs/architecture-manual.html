@@ -3,26 +3,66 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>QuickRelay 架构手册</title>
+<title>QuickRelay 架构与实现原理手册（含全量变量与参数字典）</title>
 <style>
-  :root { --bg:#070d1a; --surface:#0f172a; --card:#162033; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --border:#1e293b; }
-  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
-  body { background:var(--bg); color:var(--text); line-height:1.75; }
-  nav { display:flex; justify-content:space-between; align-items:center; max-width:960px; margin:0 auto; padding:20px 24px; border-bottom:1px solid var(--border); }
-  nav a { color:var(--muted); text-decoration:none; margin-left:20px; font-size:14px; }
-  nav a:hover, nav a.active { color:var(--accent); font-weight:600; }
-  main { max-width:960px; margin:0 auto; padding:40px 24px 80px; }
-  h1 { font-size:34px; margin-bottom:10px; }
-  .lead { color:var(--muted); margin-bottom:32px; }
-  h2 { font-size:22px; color:var(--accent); margin:36px 0 14px; padding-bottom:6px; border-bottom:1px solid var(--border); }
-  p, li { color:#cbd5e1; margin-bottom:10px; }
-  ul { padding-left:22px; }
-  pre { background:#020617; border:1px solid var(--border); border-radius:10px; padding:16px; overflow:auto; margin:12px 0 20px; font-size:13px; color:#38bdf8; }
-  code { background:#1e293b; padding:2px 6px; border-radius:4px; font-size:13px; color:#e2e8f0; }
-  pre code { background:none; padding:0; color:#e2e8f0; }
-  table { width:100%; border-collapse:collapse; margin:14px 0 22px; font-size:14px; }
-  th, td { border:1px solid var(--border); padding:10px 12px; text-align:left; }
-  th { background:var(--card); color:var(--accent); }
+  :root {
+    --bg: #070d1a;
+    --surface: #0f172a;
+    --card: #162033;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #34d399;
+    --warn: #fbbf24;
+    --border: #1e293b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  body { background: var(--bg); color: var(--text); line-height: 1.75; }
+  nav {
+    display: flex; justify-content: space-between; align-items: center;
+    max-width: 1180px; margin: 0 auto; padding: 20px 24px;
+    border-bottom: 1px solid var(--border); flex-wrap: wrap; gap: 12px;
+  }
+  nav a { color: var(--muted); text-decoration: none; margin-left: 18px; font-size: 14px; }
+  nav a:hover, nav a.active { color: var(--accent); font-weight: 600; }
+  .layout {
+    max-width: 1180px; margin: 0 auto; padding: 32px 24px 90px;
+    display: grid; grid-template-columns: 250px 1fr; gap: 36px; align-items: start;
+  }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .toc { position: static !important; } }
+  .toc {
+    position: sticky; top: 20px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+    font-size: 13px; max-height: calc(100vh - 40px); overflow-y: auto;
+  }
+  .toc h4 { color: var(--accent); margin-bottom: 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; }
+  .toc a { display: block; color: var(--muted); text-decoration: none; padding: 4px 0; transition: color .15s; }
+  .toc a:hover { color: var(--text); }
+  main { min-width: 0; }
+  h1 { font-size: 32px; margin-bottom: 10px; line-height: 1.3; }
+  .lead { color: var(--muted); margin-bottom: 28px; font-size: 16px; }
+  h2 {
+    font-size: 22px; color: var(--accent); margin: 44px 0 14px;
+    padding-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 17px; color: var(--accent2); margin: 24px 0 10px; }
+  p, li { color: #cbd5e1; margin-bottom: 10px; font-size: 14.5px; }
+  ul, ol { padding-left: 22px; margin-bottom: 14px; }
+  pre {
+    background: #020617; border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px; overflow: auto; margin: 12px 0 20px; font-size: 13px;
+    color: #38bdf8; line-height: 1.55;
+  }
+  code { background: #1e293b; padding: 2px 6px; border-radius: 4px; font-size: 12.5px; color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  pre code { background: none; padding: 0; color: #e2e8f0; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0 24px; font-size: 13.5px; }
+  th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; vertical-align: top; }
+  th { background: var(--card); color: var(--accent); font-weight: 600; white-space: nowrap; }
+  tr:nth-child(even) td { background: rgba(15, 23, 42, 0.45); }
+  .callout {
+    background: rgba(56, 189, 248, 0.08); border-left: 4px solid var(--accent);
+    border-radius: 8px; padding: 14px 16px; margin: 16px 0; font-size: 14px;
+  }
 </style>
 </head>
 <body>
@@ -30,59 +70,176 @@
   <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
   <div>
     <a href="index.html">主页</a>
+    <a href="demo.html">测试 Demo</a>
+    <a href="wireguard.html">WireGuard 穿透</a>
     <a href="user-manual.html">用户手册</a>
     <a class="active" href="architecture-manual.html">架构手册</a>
   </div>
 </nav>
-<main>
-  <h1>QuickRelay 架构手册</h1>
-  <p class="lead">深入解析双区线程模型、8-Crate 依赖边界、无锁转发热路径与 Share-Nothing 多实例横向扩展设计。</p>
 
-  <h2>1. 总体双区架构</h2>
-  <pre><code>┌────────────────────────────────────────────────────────────────┐
-│                     quickrelay (单进程)                         │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ 数据面 (std::thread + mio::Poll + SO_REUSEPORT, 线程内无锁) │  │
-│  │  TurnEngine / Worker ──► AllocShard (PortPool + MinHeap) │  │
-│  │                      ──► Relay Socket Pool (零 bind 复用) │  │
-│  │                      ──► ChannelData 零堆分配热路径        │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ 控制面 (独立 tokio + axum)                                │  │
-│  │  /admin · /metrics · /healthz · /readyz · /api/v1/*      │  │
-│  │  Bearer + HMAC-SHA256 双鉴权 · RuntimeConfigStore         │  │
-│  └──────────────────────────────────────────────────────────┘  │
-└────────────────────────────────────────────────────────────────┘</code></pre>
+<div class="layout">
+  <aside class="toc">
+    <h4>架构目录</h4>
+    <a href="#sec-dual-plane">1. 双区线程隔离架构</a>
+    <a href="#sec-crates">2. 8-Crate 依赖边界</a>
+    <a href="#sec-hotpath">3. 亚毫秒级转发热路径原理</a>
+    <a href="#sec-cli">4. quickrelay CLI 参数参考</a>
+    <a href="#sec-wg-cli">5. wg-turn-proxy CLI 参数参考</a>
+    <a href="#sec-config">6. 全量 TOML 配置参数字典</a>
+    <a href="#sec-auth">7. 认证、Nonce 隔离与 SSRF 防护</a>
+    <a href="#sec-scale">8. Share-Nothing 多实例横向扩展</a>
+    <a href="#sec-control">9. 控制面 REST / 指标与热更新</a>
+  </aside>
 
-  <h2>2. 8-Crate Workspace 拓扑与隔离边界</h2>
-  <table>
-    <thead><tr><th>Crate</th><th>职责</th><th>关键约束</th></tr></thead>
-    <tbody>
-      <tr><td><code>quickrelay-protocol</code></td><td>STUN/TURN 消息头、TLV 属性、XOR 地址、HMAC-SHA1/256、CRC-32 Fingerprint</td><td>零 I/O、零锁、无 tokio/mio</td></tr>
-      <tr><td><code>quickrelay-binding</code></td><td>STUN Binding 语义（CHANGE-REQUEST、ICE 角色校验、错误码）</td><td>不依赖 protocol 与 I/O</td></tr>
-      <tr><td><code>quickrelay-transport</code></td><td><code>mio::Poll</code> worker、UDP/TCP 连接管理、RFC 4571/6062 长度前缀成帧</td><td>不解析协议语义</td></tr>
-      <tr><td><code>quickrelay-auth</code></td><td>Long-term / Ephemeral / Static Key 认证、多实例 Nonce 防重放</td><td><code>subtle</code> 恒定时间比对</td></tr>
-      <tr><td><code>quickrelay-core</code></td><td><code>AllocShard</code> 状态机、O(1) 端口池、令牌桶限速、最小堆过期回收</td><td>纯无 I/O、单线程无锁</td></tr>
-      <tr><td><code>quickrelay-config</code></td><td>TOML 静态配置、多实例端口段冲突自检、内存态 <code>RuntimeConfigStore</code></td><td>变更不落盘、支持单键回滚</td></tr>
-      <tr><td><code>quickrelay-metrics</code></td><td>Prometheus <code>/metrics</code>、<code>/readyz</code>、<code>/admin</code> UI、ACL 与双鉴权 REST</td><td>独立 tokio 运行时</td></tr>
-      <tr><td><code>quickrelay-server</code></td><td>唯一装配层：<code>TurnEngine</code>、<code>tls.rs</code>、<code>binding_chain.rs</code> 与 CLI</td><td>产出 <code>quickrelay</code> 二进制</td></tr>
-    </tbody>
-  </table>
+  <main>
+    <h1>QuickRelay 架构原理与全量参数实现手册</h1>
+    <p class="lead">深入解析 QuickRelay 数据面/控制面双区隔离、无锁分片状态机、Relay Socket 复用池（Allocate P99 821 µs）、ChannelData 零堆分配转发、WireGuard NAT 穿透以及每一个 CLI 参数、环境变量与 TOML 配置字段的底层实现。</p>
 
-  <h2>3. 性能优化关键设计</h2>
-  <ul>
-    <li><strong>Relay Socket 复用池</strong>：释放 Allocation 时将已绑定的 Relay Socket 归还至空闲池（上限 512），消除高频 Allocate 时的系统调用抖动，使 Allocate UDP P99 从 1165 µs 降至 <strong>821 µs</strong>。</li>
-    <li><strong>ChannelData 零每包堆分配</strong>：在 worker 栈上复用 64 KB 收发缓冲区，<code>0x4000..=0x7FFF</code> 帧直接原地切片转发。</li>
-    <li><strong>非 O(N) 超时回收</strong>：采用 <code>BinaryHeap&lt;Reverse&lt;ExpiryEntry&gt;&gt;</code> 懒删除最小堆，5,000 allocation 内存占用远低于 16 MB 预算。</li>
-    <li><strong>批量收发与 TLS 热重载</strong>：<code>quickrelay-transport::batch</code> 抽象批量 UDP 收发（Linux 就绪 <code>recvmmsg</code>/<code>sendmmsg</code>），<code>TlsReloader</code> 支持无损热切换证书；<code>Worker::clone_udp()</code> 通过复制 fd 发送回包，彻底避免 Linux <code>SO_REUSEPORT</code> 抢包。</li>
-  </ul>
+    <!-- ==================== 1. 双区架构 ==================== -->
+    <h2 id="sec-dual-plane">1. 数据面 / 控制面双区线程隔离架构</h2>
+    <p>QuickRelay 刻意避免在媒体转发热路径上引入 <code>tokio</code> 异步调度器与全局锁：数据面使用纯同步 OS 线程 + <code>mio::Poll</code>（Linux epoll / macOS kqueue / Windows IOCP）+ <code>SO_REUSEPORT</code>，控制面则运行在独立的 <code>tokio</code> + <code>axum</code> 运行时中，两者仅通过原子指标与轻量读快照交互，保证高并发控制面 API 查询或压测绝不抖动媒体转发延迟。</p>
+    <pre><code>┌──────────────────────────────────────────────────────────────────────────┐
+│                         quickrelay (单进程双区架构)                       │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │ 数据面 (std::thread + mio::Poll + SO_REUSEPORT, 每线程完全无锁)     │  │
+│  │  • Worker::clone_udp() — 复制 fd 发回包，根除 Linux SO_REUSEPORT 抢包│  │
+│  │  • TurnEngine ──► AllocShard (O(1) PortPool + MinHeap 懒删除超时)   │  │
+│  │               ──► idle_relays (上限 512 预绑定 Relay Socket 复用池) │  │
+│  │               ──► 64KB 栈缓冲 ChannelData (0x4000..=0x7FFF) 零分配  │  │
+│  └────────────────────────────────────────────────────────────────────┘  │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │ 控制面 (独立 tokio + axum 运行时)                                   │  │
+│  │  • /admin (内置暗黑 Web 控制台) · /metrics (Prometheus)            │  │
+│  │  • /healthz · /readyz (Drain 返回 503) · /api/v1/acl|drain|perf    │  │
+│  │  • Bearer + HMAC-SHA256 双鉴权 · RuntimeConfigStore 内存热更新回滚  │  │
+│  └────────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────┘</code></pre>
 
-  <h2>4. Share-Nothing 多实例横向扩展</h2>
-  <ul>
-    <li><strong>整实例线性扩容</strong>：不跨实例同步 Allocation 状态，保持单包路径零跨线程/跨进程锁。</li>
-    <li><strong>互斥端口段与命名空间</strong>：每实例独立 <code>min_port..=max_port</code>、<code>instance_id</code> 与 <code>nonce_salt</code>。</li>
-    <li><strong>过载与排空重定向</strong>：满载或 Drain 时返回 <code>300 Try Alternate</code>（<code>ALTERNATE-SERVER</code>），配合上游信令（如 QuickMeet <code>qm-signaling</code>）读取 <code>/readyz</code> + <code>/metrics</code> 实现动态负载均衡。</li>
-  </ul>
-</main>
+    <!-- ==================== 2. 8-Crate 拓扑 ==================== -->
+    <h2 id="sec-crates">2. 8-Crate Workspace 拓扑与依赖隔离边界</h2>
+    <table>
+      <thead><tr><th>Crate</th><th>核心职责</th><th>架构硬约束</th></tr></thead>
+      <tbody>
+        <tr><td><code>quickrelay-protocol</code></td><td>RFC 5389/8489/5766/8656 编解码：STUN/TURN 头、TLV 属性、XOR 地址、HMAC-SHA1/256、CRC-32 Fingerprint。</td><td>零 I/O、零锁、严禁依赖 tokio/mio。</td></tr>
+        <tr><td><code>quickrelay-binding</code></td><td>STUN Binding 语义处理（CHANGE-REQUEST、ICE 角色冲突检测、错误码构建）。</td><td>纯状态函数，不依赖 protocol 与 I/O。</td></tr>
+        <tr><td><code>quickrelay-transport</code></td><td><code>mio::Poll</code> Worker 循环、UDP/TCP 连接管理、RFC 4571/6062 16-bit 长度前缀成帧、批量收发抽象（<code>batch.rs</code>）。</td><td>纯传输层，不解析 STUN/TURN 协议语义。</td></tr>
+        <tr><td><code>quickrelay-auth</code></td><td>Long-term MD5/SHA-256、Ephemeral <code>timestamp:user</code> HMAC-SHA1、Static Key、多实例隔离 <code>NonceManager</code>（438 Stale Nonce）。</td><td>全程使用 <code>subtle</code> 恒定时间比对防计时攻击。</td></tr>
+        <tr><td><code>quickrelay-core</code></td><td><code>AllocShard</code> 分配状态机、O(1) <code>PortPool</code> 互斥端口池、令牌桶限速、<code>BinaryHeap</code> 懒删除过期回收、SSRF 守卫。</td><td>纯无 I/O、单线程无锁。</td></tr>
+        <tr><td><code>quickrelay-config</code></td><td>TOML 静态配置解析、多实例 <code>peer_relay_ranges</code> 端口段冲突自检、内存态 <code>RuntimeConfigStore</code>。</td><td>运行期修改不落盘，支持单键回滚与凭证 409 保护。</td></tr>
+        <tr><td><code>quickrelay-metrics</code></td><td>Prometheus <code>/metrics</code>、<code>/healthz</code>、<code>/readyz</code>、内置 <code>/admin</code> 控制台、动态 ACL 与内置自压测端点。</td><td>独立 tokio 运行时，与数据面解耦。</td></tr>
+        <tr><td><code>quickrelay-server</code></td><td>唯一装配层：<code>TurnEngine</code>、<code>turn_tcp.rs</code>、<code>tls.rs</code>（<code>TlsReloader</code> 证书热重载）、<code>binding_chain.rs</code>、<code>quickrelay</code> 与 <code>wg-turn-proxy</code> 二进制。</td><td>统一入口与跨平台发布产出。</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ==================== 3. 热路径原理 ==================== -->
+    <h2 id="sec-hotpath">3. 亚毫秒级转发热路径与核心工程优化</h2>
+    <ul>
+      <li><strong>Relay Socket 复用池（<code>idle_relays</code>）</strong>：每次 <code>Allocate</code> 请求若向内核执行 <code>socket() + bind()</code> 系统调用，高并发下 P99 延迟可达 1.16 ms。QuickRelay 在释放 Allocation 时将已绑定的 UDP Relay Socket 归还至容量 512 的空闲复用池，使 Release 模式下 Allocate UDP 实测降至 <strong>P50 = 351 µs，P99 = 821 µs（&lt; 1 ms）</strong>。</li>
+      <li><strong>ChannelData 零每包堆分配</strong>：Worker 线程在栈上持有固定 64 KB 缓冲区，收到 <code>0x4000..=0x7FFF</code> 帧时直接原地切片剥离/封装 4 字节 ChannelData 头并转发，单包零 <code>Vec</code> 分配。</li>
+      <li><strong>非 O(N) 过期回收</strong>：采用 <code>BinaryHeap&lt;Reverse&lt;ExpiryEntry&gt;&gt;</code> 最小堆配合 generation 懒删除，避免 O(N) 扫描，5,000 并发 Allocation 内存占用远低于 16 MB 预算。</li>
+      <li><strong>Linux <code>SO_REUSEPORT</code> 回包修复（<code>Worker::clone_udp()</code>）</strong>：早期若在同端口新绑定回包 Socket，Linux 内核会把 ~50% 入站包哈希到回包 Socket 导致丢包。改为通过 <code>socket2::SockRef::try_clone()</code> 复制现有 fd 发送响应，彻底消除抢包。</li>
+    </ul>
+
+    <!-- ==================== 4. quickrelay CLI 参数 ==================== -->
+    <h2 id="sec-cli">4. <code>quickrelay</code> CLI 命令行与环境变量参考</h2>
+    <p>定义于 <code>crates/quickrelay-server/src/main.rs::Cli</code>：</p>
+    <table>
+      <thead><tr><th>参数 / 环境变量</th><th>类型 / 默认值</th><th>详细作用与原理</th></tr></thead>
+      <tbody>
+        <tr><td><code>--config &lt;PATH&gt;</code></td><td><code>Option&lt;String&gt;</code></td><td>指定 TOML 配置文件路径。传入后启用<strong>完整生产模式</strong>：启动 <code>TurnEngine</code>（UDP/TCP/TLS TURN 中继）+ 控制面（<code>/admin</code>、<code>/metrics</code>、<code>/readyz</code>、REST API）。未传时进入轻量 STUN Binding + ICE-TCP 模式。</td></tr>
+        <tr><td><code>--listening-ip &lt;ADDR&gt;</code></td><td><code>Vec&lt;IpAddr&gt;</code> (<code>0.0.0.0</code>)</td><td>STUN/TURN 监听 IP 地址，可重复多次以同时绑定多张网卡。</td></tr>
+        <tr><td><code>--listening-port &lt;PORT&gt;</code></td><td><code>u16</code> (<code>3478</code>)</td><td>UDP 与 TCP（RFC 6062/4571 长度前缀成帧）共用监听端口；填 `0` 由操作系统自动分配。</td></tr>
+        <tr><td><code>--workers &lt;N&gt;</code></td><td><code>usize</code> (<code>1</code>)</td><td>每个监听地址启动的 <code>SO_REUSEPORT</code> Worker 线程数。</td></tr>
+        <tr><td><code>--udp-rbuf-size &lt;OCTETS&gt;</code></td><td><code>usize</code> (<code>4194304</code> / 4MB)</td><td>每个 Worker 的内核 UDP <code>SO_RCVBUF</code> 接收缓冲区字节数，降低突发视频关键帧丢包。</td></tr>
+        <tr><td><code>--shutdown-after &lt;SECS&gt;</code></td><td><code>Option&lt;u64&gt;</code></td><td>运行指定秒数后自动优雅退出，专用于自动化冒烟与性能基准压测。</td></tr>
+        <tr><td><code>RUST_LOG</code> (环境变量)</td><td><code>info</code> / <code>debug</code></td><td>控制 <code>tracing</code> 日志过滤级别（例如 <code>RUST_LOG=quickrelay_server=debug</code>）。</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ==================== 5. wg-turn-proxy CLI 参数 ==================== -->
+    <h2 id="sec-wg-cli">5. <code>wg-turn-proxy</code>（WireGuard TURN 穿透代理）CLI 参数参考</h2>
+    <p>定义于 <code>crates/quickrelay-server/src/bin/wg_turn_proxy.rs</code>，用于将 WireGuard UDP 流量封装为 RFC 5766 4 字节头 ChannelData 穿透双端对称 NAT 与企业防火墙：</p>
+    <table>
+      <thead><tr><th>CLI 参数</th><th>类型 / 默认值</th><th>详细作用与原理</th></tr></thead>
+      <tbody>
+        <tr><td><code>--turn-server &lt;IP:PORT&gt;</code></td><td><code>SocketAddr</code> (必填)</td><td>QuickRelay TURN 服务端 UDP 地址（如 <code>120.48.95.95:3478</code>）。</td></tr>
+        <tr><td><code>--username &lt;USER&gt;</code></td><td><code>String</code> (必填)</td><td>TURN 认证用户名（静态或 Ephemeral 临时凭证）。</td></tr>
+        <tr><td><code>--password &lt;PASS&gt;</code></td><td><code>String</code> (必填)</td><td>TURN 密码或 HMAC-SHA1 临时凭证。</td></tr>
+        <tr><td><code>--listen &lt;IP:PORT&gt;</code></td><td><code>SocketAddr</code> (<code>127.0.0.1:51821</code>)</td><td>本地 UDP 监听端口。将 WireGuard 配置文件的 <code>Endpoint</code> 指向该地址（建议将 WireGuard <code>MTU</code> 设为 <code>1380</code> 以预留 4 字节 ChannelData 封装开销）。</td></tr>
+        <tr><td><code>--peer-relay &lt;IP:PORT&gt;</code></td><td><code>SocketAddr</code> (必填)</td><td>对端 WireGuard 节点的 TURN Relay 地址（或直连 UDP 地址），代理会自动执行 <code>CreatePermission</code> + <code>ChannelBind</code>。</td></tr>
+        <tr><td><code>--channel &lt;NUM&gt;</code></td><td><code>u16</code> (<code>0x4000</code>)</td><td>TURN ChannelData 通道号（RFC 5766 规定范围 <code>0x4000..=0x7FFF</code>）。</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ==================== 6. 全量 TOML 参数字典 ==================== -->
+    <h2 id="sec-config">6. 全量 TOML 静态配置参数字典（<code>QuickRelayConfig</code> 6 大分段）</h2>
+    <p>所有结构体均带有 <code>#[serde(deny_unknown_fields)]</code> 强约束，拼写错误在启动期即刻拦截（定义于 <code>crates/quickrelay-config/src/lib.rs</code>）：</p>
+
+    <h3>6.1 <code>[server]</code> — 实例标识与内核缓冲</h3>
+    <table>
+      <thead><tr><th>TOML 字段</th><th>类型 / 默认值</th><th>原理与约束</th></tr></thead>
+      <tbody>
+        <tr><td><code>server.instance_id</code></td><td><code>String</code> / <code>"qr-1"</code></td><td>多实例横向扩展时的全局唯一节点 ID（不可为空），用于 Prometheus 标签与 Nonce 命名空间隔离。</td></tr>
+        <tr><td><code>server.listening_ip</code></td><td><code>Vec&lt;IpAddr&gt;</code> / <code>["0.0.0.0"]</code></td><td>STUN/TURN 监听网卡 IP 列表（至少包含一个地址）。</td></tr>
+        <tr><td><code>server.listening_port</code></td><td><code>u16</code> / <code>3478</code></td><td>STUN/TURN UDP/TCP 监听端口（1..=65535）。</td></tr>
+        <tr><td><code>server.num_workers</code></td><td><code>usize</code> / <code>0</code></td><td>数据面 Worker 线程数，<code>0</code> 表示自动按物理 CPU 核心数创建。</td></tr>
+        <tr><td><code>server.udp_rbuf_size</code></td><td><code>usize</code> / <code>4194304</code></td><td>单 Worker UDP <code>SO_RCVBUF</code> 缓冲区大小（默认 4 MB）。</td></tr>
+        <tr><td><code>server.log_level</code></td><td><code>String</code> / <code>"info"</code></td><td>默认日志过滤级别。</td></tr>
+      </tbody>
+    </table>
+
+    <h3>6.2 <code>[turn]</code> — 中继端口池、配额与过载重定向</h3>
+    <table>
+      <thead><tr><th>TOML 字段</th><th>类型 / 默认值</th><th>原理与约束</th></tr></thead>
+      <tbody>
+        <tr><td><code>turn.relay_ip</code></td><td><code>IpAddr</code> / <code>127.0.0.1</code></td><td>在 <code>XOR-RELAYED-ADDRESS</code> 中对外通告的中继 IP。<strong>云服务器部署务必填写公网 EIP（如 <code>120.48.95.95</code>）</strong>。</td></tr>
+        <tr><td><code>turn.min_port</code> / <code>max_port</code></td><td><code>u16</code> / <code>49152</code>..<code>65535</code></td><td>本实例独占的 TURN 中继 UDP 端口池闭区间（需满足 <code>0 &lt; min_port &lt;= max_port</code>），云安全组需同步放行此 UDP 端口段。</td></tr>
+        <tr><td><code>turn.peer_relay_ranges</code></td><td><code>Vec&lt;(u16, u16)&gt;</code> / <code>[]</code></td><td>同宿主机其他 QuickRelay 实例的中继端口段列表。启动期 <code>PortPool::ranges_overlap</code> 会执行严格互斥校验，若发现任意端口重叠立即拒绝启动。</td></tr>
+        <tr><td><code>turn.max_allocations</code></td><td><code>usize</code> / <code>5000</code></td><td>本实例最大并发 TURN Allocation 上限（必须 `&gt; 0`）。</td></tr>
+        <tr><td><code>turn.max_allocations_per_user</code></td><td><code>usize</code> / <code>64</code></td><td>单用户并发 Allocation 配额（对应 coturn <code>user-quota</code>），防单账号耗尽端口池。</td></tr>
+        <tr><td><code>turn.max_bps</code></td><td><code>u64</code> / <code>0</code></td><td>单 Allocation 令牌桶限速阈值（字节/秒），<code>0</code> 表示不限速（对应 coturn <code>max-bps</code>）。</td></tr>
+        <tr><td><code>turn.alternate_server</code></td><td><code>Option&lt;SocketAddr&gt;</code> / <code>None</code></td><td>当本实例满载或进入优雅排空（Drain）状态时，向新 <code>Allocate</code> 请求返回 <code>300 Try Alternate</code> + <code>ALTERNATE-SERVER</code> 引导客户端无缝切换至该备选节点。</td></tr>
+        <tr><td><code>turn.allow_udp_relay</code> / <code>allow_tcp_relay</code></td><td><code>bool</code> / <code>true</code></td><td>UDP / TCP 中继转发总开关（支持通过控制面 REST API 运行期动态热切换）。</td></tr>
+      </tbody>
+    </table>
+
+    <h3>6.3 <code>[tls]</code>、<code>[auth]</code>、<code>[rest]</code>、<code>[metrics]</code></h3>
+    <table>
+      <thead><tr><th>TOML 字段</th><th>类型 / 默认值</th><th>原理与约束</th></tr></thead>
+      <tbody>
+        <tr><td><code>tls.enabled</code> / <code>tls_listening_port</code></td><td><code>bool</code> (<code>false</code>) / <code>u16</code> (<code>5349</code>)</td><td>开启 TURNS（TURN-over-TLS）加密监听端口。</td></tr>
+        <tr><td><code>tls.tls_min_version</code></td><td><code>String</code> / <code>"1.3"</code></td><td>最低 TLS 版本，仅允许 <code>"1.3"</code> 或 <code>"1.2"</code>。</td></tr>
+        <tr><td><code>tls.cert_path</code> / <code>key_path</code></td><td><code>Option&lt;String&gt;</code></td><td>PEM 证书与私钥路径（<code>tls.enabled = true</code> 时必填），支持 <code>TlsReloader</code> 无损热重载。</td></tr>
+        <tr><td><code>auth.realm</code> / <code>auth_namespace</code></td><td><code>String</code> / <code>"quickrelay"</code> / <code>"default"</code></td><td>STUN/TURN 认证域与多实例密钥隔离命名空间（不可为空）。</td></tr>
+        <tr><td><code>auth.static_auth_secret</code></td><td><code>Option&lt;String&gt;</code></td><td>WebRTC Ephemeral 临时凭证共享密钥（对应 coturn <code>static-auth-secret</code>），与 QuickMeet <code>ice_dispatch</code> 联动实现零数据库动态签发。</td></tr>
+        <tr><td><code>auth.users</code></td><td><code>Vec&lt;String&gt;</code> / <code>[]</code></td><td>静态 <code>"username:password"</code> 账号列表（对应 coturn <code>user</code>）。</td></tr>
+        <tr><td><code>auth.nonce_ttl_secs</code></td><td><code>u64</code> / <code>3600</code></td><td>Nonce 有效时间（秒），过期返回 <code>438 Stale Nonce</code> 并刷新防重放。</td></tr>
+        <tr><td><code>rest.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>false</code>) / <code>127.0.0.1:8081</code></td><td>控制面管理 REST API 与 <code>/admin</code> 控制台开关（默认仅监听本机回环）。</td></tr>
+        <tr><td><code>rest.bearer_token</code> / <code>hmac_secret</code></td><td><code>Option&lt;String&gt;</code></td><td>控制面 Bearer Token 与 HMAC-SHA256 双鉴权密钥（<code>rest.enabled = true</code> 时至少配置其一，否则拒绝启动）。</td></tr>
+        <tr><td><code>rest.hmac_max_skew_secs</code></td><td><code>u64</code> / <code>300</code></td><td>HMAC 请求时间戳允许的最大时钟偏移秒数，防重放攻击。</td></tr>
+        <tr><td><code>metrics.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>true</code>) / <code>127.0.0.1:9090</code></td><td>Prometheus <code>/metrics</code>、<code>/healthz</code>、<code>/readyz</code> 暴露地址。</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ==================== 7. 安全与认证 ==================== -->
+    <h2 id="sec-auth">7. 认证机制、Nonce 隔离与 SSRF 内网防护</h2>
+    <ul>
+      <li><strong>三模式鉴权与恒定时间比对</strong>：支持 RFC 5389 Long-term MD5、RFC 8489 SHA-256、coturn 风格 Ephemeral 临时凭证（<code>timestamp:user</code> + <code>HMAC-SHA1</code>）。所有 MAC 校验均使用 <code>subtle::ConstantTimeEq</code> 消除侧信道计时泄漏。</li>
+      <li><strong>SSRF 守卫</strong>：在 <code>CreatePermission</code> 与 <code>ChannelBind</code> 阶段，<code>quickrelay-core</code> 自动拦截指向云元数据网段 <code>169.254.0.0/16</code>、多播地址与受限地址的中继目标，并按 RFC 6156 拦截跨地址族（IPv4/IPv6）非法请求（返回 <code>440 Address Family not Supported</code>）。</li>
+    </ul>
+
+    <!-- ==================== 8. 横向扩展 ==================== -->
+    <h2 id="sec-scale">8. Share-Nothing 多实例横向扩展原理</h2>
+    <p>QuickRelay 摒弃了跨节点同步 Allocation 状态的复杂设计，以整实例为最小扩容单元：</p>
+    <ol>
+      <li>每台实例分配独立的 <code>instance_id</code>、互斥的 <code>min_port..=max_port</code> 与独立 Nonce 盐值，消除一切跨机锁竞争；</li>
+      <li>运维下线升级时调用 <code>POST /api/v1/drain</code>：实例 <code>/readyz</code> 立即返回 <code>503</code>，新 <code>Allocate</code> 请求收到 <code>300 Try Alternate</code> 重定向至 <code>alternate_server</code>，存量通话不受任何影响直至自然结束。</li>
+    </ol>
+
+    <!-- ==================== 9. 控制面与热更新 ==================== -->
+    <h2 id="sec-control">9. 控制面 REST API、<code>/admin</code> 控制台与内存热更新</h2>
+    <p><code>RuntimeConfigStore</code> 允许在不停机情况下动态调整限速、ACL 黑白名单、UDP/TCP 转发开关，且所有运行期补丁严格<strong>不修改磁盘 TOML 文件</strong>、支持按单键一键回滚（同时对正在生效的凭证回滚返回 <code>409 Conflict</code> 防止误断在线会话）。内置 <code>/admin</code> 暗黑控制台可直接执行 ACL 管控、优雅排空与内置性能自压测（<code>/api/v1/perf/run</code>）。</p>
+  </main>
+</div>
 </body>
 </html>
