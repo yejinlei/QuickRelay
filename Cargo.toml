@@ -52,12 +52,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # --- control plane / management (Stage 4) ----------------------------------
 # Control plane runs on tokio; the UDP/TCP data plane does NOT (tech-stack §2).
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal", "io-util"] }
 axum = "0.7"
 tower = "0.5"
 
 # --- TLS (Stage 4, RFC 8326 / RFC 7635) -----------------------------------
 rustls = "0.23"
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
 
 # --- quickrelay crates -----------------------------------------------------
 quickrelay-protocol = { path = "crates/quickrelay-protocol", version = "0.1.0" }

@@ -173,6 +173,12 @@ impl AllocShard {
         self.draining
     }
 
+    /// Username owning the allocation identified by `tuple`, if any.
+    pub fn allocation_username(&self, tuple: &FiveTuple) -> Option<&str> {
+        let id = *self.by_tuple.get(tuple)?;
+        self.by_id.get(&id).map(|a| a.username.as_str())
+    }
+
     /// Update the rate limit applied to *future* allocations (existing allocations keep their old limit).
     pub fn set_default_max_bps(&mut self, bytes_per_sec: u64) {
         self.config.max_bps_per_alloc = bytes_per_sec;

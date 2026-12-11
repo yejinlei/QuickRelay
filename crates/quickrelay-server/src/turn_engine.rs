@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mio::net::UdpSocket;
@@ -50,6 +50,56 @@ fn from_mapped(m: &MappedAddress) -> SocketAddr {
 const LISTENER_TOKEN: Token = Token(0);
 const FIRST_RELAY_TOKEN: usize = 1;
 
+#[cfg(unix)]
+fn bind_udp_reuse_port(addr: SocketAddr) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    Ok(UdpSocket::from_std(sock.into()))
+}
+
+/// Events delivered by the Tokio-free TCP/TLS front-end to the single
+/// data-plane thread that owns `AllocShard`.
+#[derive(Debug)]
+pub enum TcpEvent {
+    /// A connection was accepted. `sink` receives complete STUN/TURN payloads;
+    /// the writer thread adds the RFC 4571 length prefix.
+    Connected {
+        client_addr: SocketAddr,
+        server_addr: SocketAddr,
+        transport: ClientTransport,
+        sink: mpsc::Sender<Vec<u8>>,
+    },
+    /// One complete RFC 4571 frame (STUN/TURN message or ChannelData).
+    Frame {
+        client_addr: SocketAddr,
+        server_addr: SocketAddr,
+        transport: ClientTransport,
+        payload: Vec<u8>,
+    },
+    /// The connection closed; the engine releases its allocation and sink.
+    Closed {
+        client_addr: SocketAddr,
+        server_addr: SocketAddr,
+        transport: ClientTransport,
+    },
+}
+
+/// Cloneable bridge between TCP/TLS connection threads and the data plane.
+#[derive(Clone)]
+pub struct TcpBridge {
+    tx: mpsc::Sender<TcpEvent>,
+}
+
+impl TcpBridge {
+    pub fn send(&self, event: TcpEvent) -> Result<(), mpsc::SendError<TcpEvent>> {
+        self.tx.send(event)
+    }
+}
+
 /// Lock-free counters updated by [`TurnEngine`] and scraped by `quickrelay-metrics`.
 #[derive(Debug, Default)]
 pub struct TurnCounters {
@@ -68,6 +118,7 @@ pub struct TurnCounters {
 pub struct TurnControl {
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
+    max_bps: Arc<AtomicU64>,
     counters: Arc<TurnCounters>,
 }
 
@@ -82,6 +133,12 @@ impl TurnControl {
 
     pub fn is_draining(&self) -> bool {
         self.drain.load(Ordering::Relaxed)
+    }
+
+    /// Update the default bandwidth limit applied to future allocations.
+    /// `0` means unlimited. Existing allocations keep their original limiter.
+    pub fn set_max_bps(&self, bps: u64) {
+        self.max_bps.store(bps, Ordering::Relaxed);
     }
 
     pub fn counters(&self) -> &Arc<TurnCounters> {
@@ -106,7 +163,11 @@ pub struct TurnEngine {
     idle_relays: HashMap<SocketAddr, (Token, UdpSocket)>,
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
+    max_bps: Arc<AtomicU64>,
     counters: Arc<TurnCounters>,
+    tcp_rx: Option<mpsc::Receiver<TcpEvent>>,
+    /// Client 5-tuple -> writer channel for TCP/TLS connections.
+    tcp_sinks: HashMap<FiveTuple, mpsc::Sender<Vec<u8>>>,
 }
 
 impl TurnEngine {
@@ -116,21 +177,87 @@ impl TurnEngine {
         shard_config: ShardConfig,
         auth: Arc<dyn CredentialProvider>,
     ) -> io::Result<(Self, TurnControl)> {
+        let (engine, control, _bridge) = Self::bind_inner(listen_addr, shard_config, auth, None)?;
+        Ok((engine, control))
+    }
+
+    /// Like [`TurnEngine::bind`], but sets `SO_REUSEPORT` before bind so
+    /// multiple worker processes/threads can share the same UDP port.
+    #[cfg(unix)]
+    pub fn bind_reuse_port(
+        listen_addr: SocketAddr,
+        shard_config: ShardConfig,
+        auth: Arc<dyn CredentialProvider>,
+    ) -> io::Result<(Self, TurnControl, TcpBridge)> {
+        let (tx, rx) = mpsc::channel();
+        let (engine, control, _) = Self::bind_inner_with(
+            listen_addr,
+            shard_config,
+            auth,
+            Some(rx),
+            true,
+        )?;
+        Ok((engine, control, TcpBridge { tx }))
+    }
+
+    /// Bind UDP plus create the channel used by the TCP/TLS front-end.
+    pub fn bind_with_tcp(
+        listen_addr: SocketAddr,
+        shard_config: ShardConfig,
+        auth: Arc<dyn CredentialProvider>,
+    ) -> io::Result<(Self, TurnControl, TcpBridge)> {
+        let (tx, rx) = mpsc::channel();
+        let (engine, control, _) =
+            Self::bind_inner(listen_addr, shard_config, auth, Some(rx))?;
+        Ok((engine, control, TcpBridge { tx }))
+    }
+
+    fn bind_inner(
+        listen_addr: SocketAddr,
+        shard_config: ShardConfig,
+        auth: Arc<dyn CredentialProvider>,
+        tcp_rx: Option<mpsc::Receiver<TcpEvent>>,
+    ) -> io::Result<(Self, TurnControl, Option<TcpBridge>)> {
+        Self::bind_inner_with(listen_addr, shard_config, auth, tcp_rx, false)
+    }
+
+    fn bind_inner_with(
+        listen_addr: SocketAddr,
+        shard_config: ShardConfig,
+        auth: Arc<dyn CredentialProvider>,
+        tcp_rx: Option<mpsc::Receiver<TcpEvent>>,
+        reuse_port: bool,
+    ) -> io::Result<(Self, TurnControl, Option<TcpBridge>)> {
         let poll = Poll::new()?;
-        let mut listener = UdpSocket::bind(listen_addr)?;
+        let mut listener = if reuse_port {
+            #[cfg(unix)]
+            {
+                bind_udp_reuse_port(listen_addr)?
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = reuse_port;
+                UdpSocket::bind(listen_addr)?
+            }
+        } else {
+            UdpSocket::bind(listen_addr)?
+        };
         let server_addr = listener.local_addr()?;
         poll.registry()
             .register(&mut listener, LISTENER_TOKEN, Interest::READABLE)?;
 
+        let initial_max_bps = shard_config.max_bps_per_alloc;
         let shard = AllocShard::new(shard_config)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(AtomicBool::new(false));
+        let max_bps = Arc::new(AtomicU64::new(initial_max_bps));
         let counters = Arc::new(TurnCounters::default());
         let control = TurnControl {
             stop: Arc::clone(&stop),
             drain: Arc::clone(&drain),
+            max_bps: Arc::clone(&max_bps),
             counters: Arc::clone(&counters),
         };
 
@@ -147,9 +274,13 @@ impl TurnEngine {
                 idle_relays: HashMap::new(),
                 stop,
                 drain,
+                max_bps,
                 counters,
+                tcp_rx,
+                tcp_sinks: HashMap::new(),
             },
             control,
+            None,
         ))
     }
 
@@ -166,6 +297,8 @@ impl TurnEngine {
 
         while !self.stop.load(Ordering::Relaxed) {
             self.shard.set_draining(self.drain.load(Ordering::Relaxed));
+            self.shard
+                .set_default_max_bps(self.max_bps.load(Ordering::Relaxed));
 
             if let Err(e) = self.poll.poll(&mut events, Some(Duration::from_millis(20))) {
                 if e.kind() == io::ErrorKind::Interrupted {
@@ -175,6 +308,7 @@ impl TurnEngine {
             }
 
             let now = unix_now_secs();
+            self.drain_tcp_events(now);
             for event in events.iter() {
                 if event.token() == LISTENER_TOKEN {
                     loop {
@@ -204,13 +338,101 @@ impl TurnEngine {
         Ok(())
     }
 
+    fn drain_tcp_events(&mut self, now: u64) {
+        let Some(rx) = self.tcp_rx.take() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(TcpEvent::Connected {
+                    client_addr,
+                    server_addr,
+                    transport,
+                    sink,
+                }) => {
+                    let tuple = FiveTuple {
+                        client_addr,
+                        server_addr,
+                        transport,
+                    };
+                    self.tcp_sinks.insert(tuple, sink);
+                }
+                Ok(TcpEvent::Frame {
+                    client_addr,
+                    server_addr,
+                    transport,
+                    payload,
+                }) => {
+                    let tuple = FiveTuple {
+                        client_addr,
+                        server_addr,
+                        transport,
+                    };
+                    self.handle_client_payload(&payload, tuple, now);
+                }
+                Ok(TcpEvent::Closed {
+                    client_addr,
+                    server_addr,
+                    transport,
+                }) => {
+                    let tuple = FiveTuple {
+                        client_addr,
+                        server_addr,
+                        transport,
+                    };
+                    self.tcp_sinks.remove(&tuple);
+                    // TCP connections own their allocation (RFC 6062 §6.2):
+                    // release immediately instead of waiting for Lifetime.
+                    if let Some(username) = self
+                        .shard
+                        .allocation_username(&tuple)
+                        .map(|s| s.to_owned())
+                    {
+                        if let Ok((_lifetime, freed)) =
+                            self.shard.refresh(tuple, &username, Some(0), now)
+                        {
+                            if let Some(addr) = freed {
+                                self.close_relay_socket(addr);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.tcp_rx = Some(rx);
+    }
+
+    /// Send a STUN/TURN/ChannelData payload back to the client. UDP uses the
+    /// listener socket; TCP/TLS is handed to that connection's writer thread.
+    fn send_to_client(&self, tuple: FiveTuple, payload: &[u8]) -> io::Result<()> {
+        match tuple.transport {
+            ClientTransport::Udp => self.listener.send_to(payload, tuple.client_addr).map(|_| ()),
+            ClientTransport::Tcp | ClientTransport::Tls => self
+                .tcp_sinks
+                .get(&tuple)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "TCP connection gone"))?
+                .send(payload.to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP writer gone")),
+        }
+    }
+
     fn handle_client_datagram(&mut self, data: &[u8], client_addr: SocketAddr, now: u64) {
         let five_tuple = FiveTuple {
             client_addr,
             server_addr: self.server_addr,
             transport: ClientTransport::Udp,
         };
+        self.handle_client_payload(data, five_tuple, now);
+    }
 
+    fn handle_client_payload(&mut self, data: &[u8], five_tuple: FiveTuple, now: u64) {
+        let client_addr = five_tuple.client_addr;
+
+        // On TCP/TLS, ChannelData is padded to a 4-byte boundary and the
+        // length field excludes padding (RFC 8656 §11.5). `decode_channel_data`
+        // already returns exactly the declared payload slice.
         // Fast path: ChannelData (0x4000..=0x7FFF), zero heap allocations.
         if is_channel_data(data) {
             if let Some((ch, payload)) = decode_channel_data(data) {
@@ -252,7 +474,7 @@ impl TurnEngine {
             (Method::Binding, Class::Request) => {
                 let attrs = [Attribute::XorMappedAddress(to_mapped(client_addr))];
                 if let Ok(wire) = build_response(0x0101, &txid, &attrs, None, false) {
-                    let _ = self.listener.send_to(&wire, client_addr);
+                    let _ = self.send_to_client(five_tuple, &wire);
                 }
             }
             (Method::Send, Class::Indication) => {
@@ -292,7 +514,7 @@ impl TurnEngine {
             }
             (Method::Allocate, Class::Request) => {
                 self.counters.allocate_requests.fetch_add(1, Ordering::Relaxed);
-                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0113, &txid, client_addr, now) else {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0113, &txid, five_tuple, now) else {
                     self.counters.allocate_errors.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
@@ -322,7 +544,7 @@ impl TurnEngine {
                             self.send_turn_error(
                                 0x0113,
                                 &txid,
-                                client_addr,
+                                five_tuple,
                                 &TurnError::InsufficientCapacity("failed to bind relay socket"),
                                 Some((&ctx.response_key, ctx.algorithm)),
                             );
@@ -341,7 +563,7 @@ impl TurnEngine {
                             Some((&ctx.response_key, ctx.algorithm)),
                             false,
                         ) {
-                            let _ = self.listener.send_to(&wire, client_addr);
+                            let _ = self.send_to_client(five_tuple, &wire);
                         }
                     }
                     Err(e) => {
@@ -349,7 +571,7 @@ impl TurnEngine {
                         self.send_turn_error(
                             0x0113,
                             &txid,
-                            client_addr,
+                            five_tuple,
                             &e,
                             Some((&ctx.response_key, ctx.algorithm)),
                         );
@@ -357,7 +579,7 @@ impl TurnEngine {
                 }
             }
             (Method::Refresh, Class::Request) => {
-                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0114, &txid, client_addr, now) else {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0114, &txid, five_tuple, now) else {
                     return;
                 };
                 let req_lifetime = msg.attributes.iter().find_map(|a| match a {
@@ -380,20 +602,20 @@ impl TurnEngine {
                             Some((&ctx.response_key, ctx.algorithm)),
                             false,
                         ) {
-                            let _ = self.listener.send_to(&wire, client_addr);
+                            let _ = self.send_to_client(five_tuple, &wire);
                         }
                     }
                     Err(e) => self.send_turn_error(
                         0x0114,
                         &txid,
-                        client_addr,
+                        five_tuple,
                         &e,
                         Some((&ctx.response_key, ctx.algorithm)),
                     ),
                 }
             }
             (Method::CreatePermission, Class::Request) => {
-                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0118, &txid, client_addr, now) else {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0118, &txid, five_tuple, now) else {
                     return;
                 };
                 let peer_ips: Vec<IpAddr> = msg
@@ -416,20 +638,20 @@ impl TurnEngine {
                             Some((&ctx.response_key, ctx.algorithm)),
                             false,
                         ) {
-                            let _ = self.listener.send_to(&wire, client_addr);
+                            let _ = self.send_to_client(five_tuple, &wire);
                         }
                     }
                     Err(e) => self.send_turn_error(
                         0x0118,
                         &txid,
-                        client_addr,
+                        five_tuple,
                         &e,
                         Some((&ctx.response_key, ctx.algorithm)),
                     ),
                 }
             }
             (Method::ChannelBind, Class::Request) => {
-                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0119, &txid, client_addr, now) else {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x0119, &txid, five_tuple, now) else {
                     return;
                 };
                 let mut ch = None;
@@ -454,13 +676,13 @@ impl TurnEngine {
                                 Some((&ctx.response_key, ctx.algorithm)),
                                 false,
                             ) {
-                                let _ = self.listener.send_to(&wire, client_addr);
+                                let _ = self.send_to_client(five_tuple, &wire);
                             }
                         }
                         Err(e) => self.send_turn_error(
                             0x0119,
                             &txid,
-                            client_addr,
+                            five_tuple,
                             &e,
                             Some((&ctx.response_key, ctx.algorithm)),
                         ),
@@ -468,7 +690,7 @@ impl TurnEngine {
                     _ => self.send_turn_error(
                         0x0119,
                         &txid,
-                        client_addr,
+                        five_tuple,
                         &TurnError::BadRequest("missing CHANNEL-NUMBER or XOR-PEER-ADDRESS"),
                         Some((&ctx.response_key, ctx.algorithm)),
                     ),
@@ -501,14 +723,11 @@ impl TurnEngine {
                     {
                         Ok((five_tuple, Some(ch))) => {
                             // Zero-allocation ChannelData fast path (peer -> client).
+                            let pad = five_tuple.transport != ClientTransport::Udp;
                             if let Some(written) =
-                                encode_channel_data(ch, &recv_buf[..n], false, send_buf)
+                                encode_channel_data(ch, &recv_buf[..n], pad, send_buf)
                             {
-                                if self
-                                    .listener
-                                    .send_to(&send_buf[..written], five_tuple.client_addr)
-                                    .is_ok()
-                                {
+                                if self.send_to_client(five_tuple, &send_buf[..written]).is_ok() {
                                     self.counters
                                         .relayed_packets_p2c
                                         .fetch_add(1, Ordering::Relaxed);
@@ -526,7 +745,7 @@ impl TurnEngine {
                                 Attribute::Data(recv_buf[..n].to_vec()),
                             ];
                             if let Ok(wire) = build_response(0x0017, &txid, &attrs, None, false) {
-                                if self.listener.send_to(&wire, five_tuple.client_addr).is_ok() {
+                                if self.send_to_client(five_tuple, &wire).is_ok() {
                                     self.counters
                                         .relayed_packets_p2c
                                         .fetch_add(1, Ordering::Relaxed);
@@ -553,7 +772,7 @@ impl TurnEngine {
         attrs: &[Attribute],
         error_msg_type: u16,
         txid: &TransactionId,
-        client_addr: SocketAddr,
+        five_tuple: FiveTuple,
         now: u64,
     ) -> Option<quickrelay_auth::AuthContext> {
         let mut username = None;
@@ -575,7 +794,7 @@ impl TurnEngine {
         {
             Ok(ctx) => Some(ctx),
             Err(err) => {
-                self.send_auth_error(error_msg_type, txid, client_addr, &err, now);
+                self.send_auth_error(error_msg_type, txid, five_tuple, &err, now);
                 None
             }
         }
@@ -585,7 +804,7 @@ impl TurnEngine {
         &self,
         error_msg_type: u16,
         txid: &TransactionId,
-        client_addr: SocketAddr,
+        five_tuple: FiveTuple,
         err: &AuthError,
         now: u64,
     ) {
@@ -598,7 +817,7 @@ impl TurnEngine {
             Attribute::Nonce(fresh_nonce),
         ];
         if let Ok(wire) = build_response(error_msg_type, txid, &attrs, None, false) {
-            let _ = self.listener.send_to(&wire, client_addr);
+            let _ = self.send_to_client(five_tuple, &wire);
         }
     }
 
@@ -606,7 +825,7 @@ impl TurnEngine {
         &self,
         error_msg_type: u16,
         txid: &TransactionId,
-        client_addr: SocketAddr,
+        five_tuple: FiveTuple,
         err: &TurnError,
         integrity: Option<(&[u8], IntegrityAlgorithm)>,
     ) {
@@ -617,7 +836,7 @@ impl TurnEngine {
             attrs.push(Attribute::AlternateServer(to_mapped(*alt)));
         }
         if let Ok(wire) = build_response(error_msg_type, txid, &attrs, integrity, false) {
-            let _ = self.listener.send_to(&wire, client_addr);
+            let _ = self.send_to_client(five_tuple, &wire);
         }
     }
 

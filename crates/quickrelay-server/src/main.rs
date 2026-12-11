@@ -1,5 +1,6 @@
 use std::io::{self, IsTerminal, Read};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -337,13 +338,89 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+/// Bind one TURN worker. The primary worker always gets a TCP bridge; when
+/// multiple workers share the UDP port on Unix, every socket sets
+/// SO_REUSEPORT.
+fn bind_turn_worker(
+    listen_addr: SocketAddr,
+    shard_cfg: quickrelay_core::ShardConfig,
+    auth: Arc<dyn quickrelay_auth::CredentialProvider>,
+    primary: bool,
+    multi: bool,
+) -> io::Result<(
+    quickrelay_server::turn_engine::TurnEngine,
+    quickrelay_server::turn_engine::TurnControl,
+    quickrelay_server::turn_engine::TcpBridge,
+)> {
+    use quickrelay_server::turn_engine::TurnEngine;
+
+    #[cfg(unix)]
+    if multi {
+        let _ = primary;
+        return TurnEngine::bind_reuse_port(listen_addr, shard_cfg, auth);
+    }
+
+    #[cfg(not(unix))]
+    let _ = (primary, multi);
+
+    TurnEngine::bind_with_tcp(listen_addr, shard_cfg, auth)
+}
+
+/// Applies drain/stop/max-bps to every worker and aggregates counters.
+#[derive(Clone)]
+struct AggregateTurnControl(Vec<quickrelay_server::turn_engine::TurnControl>);
+
+impl AggregateTurnControl {
+    fn set_draining(&self, draining: bool) {
+        for c in &self.0 {
+            c.set_draining(draining);
+        }
+    }
+
+    fn stop(&self) {
+        for c in &self.0 {
+            c.stop();
+        }
+    }
+
+    fn set_max_bps(&self, bps: u64) {
+        for c in &self.0 {
+            c.set_max_bps(bps);
+        }
+    }
+
+    fn counters(&self) -> Vec<Arc<quickrelay_server::turn_engine::TurnCounters>> {
+        self.0.iter().map(|c| Arc::clone(c.counters())).collect()
+    }
+}
+
+/// Split an inclusive relay port range into `workers` disjoint shards.
+/// Returns fewer ranges if there are fewer ports than workers.
+fn split_relay_range(min: u16, max: u16, workers: usize) -> Vec<(u16, u16)> {
+    if min > max || workers == 0 {
+        return Vec::new();
+    }
+    let total = (max - min) as usize + 1;
+    let count = workers.min(total).max(1);
+    let base = total / count;
+    let extra = total % count;
+    let mut out = Vec::with_capacity(count);
+    let mut start = min as usize;
+    for i in 0..count {
+        let size = base + usize::from(i < extra);
+        let end = start + size - 1;
+        out.push((start as u16, end as u16));
+        start = end + 1;
+    }
+    out
+}
+
 /// Unified production startup mode driven by `--config <PATH>`.
 fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result<(), String> {
     use quickrelay_auth::{AuthConfig, StaticCredentialStore};
     use quickrelay_config::{QuickRelayConfig, RuntimeConfigStore};
     use quickrelay_core::ShardConfig;
     use quickrelay_metrics::{build_router, ControlPlaneState, MetricsRegistry};
-    use quickrelay_server::turn_engine::TurnEngine;
 
     let raw = std::fs::read_to_string(config_path)
         .map_err(|e| format!("failed to read config '{config_path}': {e}"))?;
@@ -365,37 +442,105 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
 
     let listen_ip = cfg.server.listening_ip[0];
     let listen_addr = SocketAddr::new(listen_ip, cfg.server.listening_port);
-    let shard_cfg = ShardConfig {
+
+    // Resolve worker count. SO_REUSEPORT multi-worker is only safe where the
+    // kernel consistently hashes a UDP 4-tuple (Unix). On other platforms we
+    // deliberately run one engine rather than split state incorrectly.
+    let configured_workers = if cfg.server.num_workers == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        cfg.server.num_workers
+    };
+    #[cfg(unix)]
+    let worker_count = configured_workers.max(1);
+    #[cfg(not(unix))]
+    let worker_count = {
+        if cfg.server.num_workers > 1 {
+            tracing::warn!(
+                requested = configured_workers,
+                "multiple TURN workers are unsupported on this platform; using 1"
+            );
+        }
+        1usize
+    };
+
+    let ranges = split_relay_range(cfg.turn.min_port, cfg.turn.max_port, worker_count);
+    if ranges.len() < worker_count {
+        tracing::warn!(
+            workers = worker_count,
+            effective = ranges.len(),
+            "relay port range has fewer ports than workers; reducing worker count"
+        );
+    }
+    let worker_count = ranges.len().max(1);
+    let max_alloc_per_worker = (cfg.turn.max_allocations / worker_count).max(1);
+    // Per-user quota is enforced inside each shard. Divide it too so that N
+    // workers do not multiply the configured cluster-wide-per-user limit by N.
+    let max_user_per_worker =
+        (cfg.turn.max_allocations_per_user / worker_count).max(1);
+
+    let make_shard_cfg = |(pmin, pmax): (u16, u16)| ShardConfig {
         relay_ip: cfg.turn.relay_ip,
-        relay_port_min: cfg.turn.min_port,
-        relay_port_max: cfg.turn.max_port,
-        max_allocations: cfg.turn.max_allocations,
-        max_allocations_per_user: cfg.turn.max_allocations_per_user,
+        relay_port_min: pmin,
+        relay_port_max: pmax,
+        max_allocations: max_alloc_per_worker,
+        max_allocations_per_user: max_user_per_worker,
         max_bps_per_alloc: cfg.turn.max_bps,
         alternate_server: cfg.turn.alternate_server,
         ..ShardConfig::default()
     };
 
-    let (mut engine, control) =
-        TurnEngine::bind(listen_addr, shard_cfg, auth).map_err(|e| e.to_string())?;
-    let bound_addr = engine.local_addr();
-    let worker_handle = thread::Builder::new()
-        .name("quickrelay-turn-0".into())
-        .spawn(move || {
-            if let Err(e) = engine.run() {
-                tracing::error!("turn worker exited with error: {e}");
-            }
-        })
-        .map_err(|e| e.to_string())?;
+    // Start every worker with its own disjoint relay sub-range. The first
+    // worker also owns the TCP/TLS bridge; additional workers are UDP-only.
+    let mut controls: Vec<quickrelay_server::turn_engine::TurnControl> = Vec::new();
+    let mut worker_handles: Vec<JoinHandle<()>> = Vec::new();
+    let mut tcp_bridge: Option<quickrelay_server::turn_engine::TcpBridge> = None;
+    let mut bound_addr = listen_addr;
+
+    for (index, range) in ranges.iter().copied().enumerate() {
+        let (mut engine, control, bridge) = bind_turn_worker(
+            listen_addr,
+            make_shard_cfg(range),
+            auth.clone(),
+            index == 0,
+            worker_count > 1,
+        )
+        .map_err(|e| format!("turn worker {index} failed: {e}"))?;
+        if index == 0 {
+            bound_addr = engine.local_addr();
+            tcp_bridge = Some(bridge);
+        }
+        controls.push(control);
+        worker_handles.push(
+            thread::Builder::new()
+                .name(format!("quickrelay-turn-{index}"))
+                .spawn(move || {
+                    if let Err(e) = engine.run() {
+                        tracing::error!("turn worker {index} exited with error: {e}");
+                    }
+                })
+                .map_err(|e| e.to_string())?,
+        );
+    }
+
+    let tcp_bridge = tcp_bridge.expect("at least one TURN worker");
+    let control = AggregateTurnControl(controls);
 
     let metrics_reg = Arc::new(MetricsRegistry::new(cfg.turn.max_allocations as u64));
     let runtime_store = Arc::new(RuntimeConfigStore::from_config(&cfg));
+    let runtime_for_stats = Arc::clone(&runtime_store);
     let cp_state = ControlPlaneState::new(
         cfg.server.instance_id.clone(),
         Arc::clone(&metrics_reg),
         runtime_store,
         cfg.rest.clone(),
     );
+    // Propagate REST/admin drain requests into the TURN data plane so new
+    // Allocate requests are rejected/redirected, not just /readyz flipped.
+    let drain_control = control.clone();
+    cp_state.set_drain_hook(move |draining| drain_control.set_draining(draining));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -426,32 +571,107 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
             let _ = axum::serve(listener, app).await;
         });
 
-        // Optional TCP/TLS 443/5349 framed control listener (RFC 6062 / RFC 8326)
-        let tcp_task = if cfg.turn.allow_tcp_relay {
-            let tcp_port = if cfg.tls.enabled {
-                cfg.tls.tls_listening_port
-            } else {
-                cfg.server.listening_port
-            };
-            let tcp_addr = SocketAddr::new(listen_ip, tcp_port);
-            match tokio::net::TcpListener::bind(tcp_addr).await {
-                Ok(tcp_listener) => {
-                    tracing::info!(turn_tcp_tls = %tcp_addr, "TURN TCP/TLS listener ready");
-                    Some(tokio::spawn(async move {
-                        while let Ok((stream, peer)) = tcp_listener.accept().await {
-                            tokio::spawn(async move {
-                                let mut peek = [0u8; 64];
-                                if let Ok(n) = stream.peek(&mut peek).await {
-                                    if n > 0 && quickrelay_server::tls::looks_like_tls_record(&peek[..n]) {
-                                        tracing::debug!(%peer, "detected TLS record on TURN TCP listener");
-                                    }
-                                }
-                            });
-                        }
-                    }))
+        // Bridge lock-free data-plane counters into the Prometheus registry.
+        // Without this /metrics reports zero for every TURN counter even
+        // while media is flowing.
+        let stats_control = control.clone();
+        let stats_reg = Arc::clone(&metrics_reg);
+        let stats_runtime = Arc::clone(&runtime_for_stats);
+        let stats_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let counters = stats_control.counters();
+                macro_rules! sync_counter {
+                    ($field:ident) => {{
+                        let total: u64 = counters
+                            .iter()
+                            .map(|c| c.$field.load(Ordering::Relaxed))
+                            .sum();
+                        stats_reg.$field.store(total, Ordering::Relaxed)
+                    }};
+                }
+                sync_counter!(active_allocations);
+                sync_counter!(allocate_requests);
+                sync_counter!(allocate_errors);
+                sync_counter!(relayed_packets_c2p);
+                sync_counter!(relayed_packets_p2c);
+                sync_counter!(relayed_bytes_c2p);
+                sync_counter!(relayed_bytes_p2c);
+                sync_counter!(dropped_packets);
+
+                // Apply runtime REST changes that the data plane can consume
+                // without rebuilding sockets.
+                let snapshot = stats_runtime.snapshot();
+                stats_control.set_max_bps(snapshot.max_bps);
+            }
+        });
+
+        // TCP listener for TURN over TCP / ICE-TCP (RFC 6062 / RFC 4571).
+        // Runs on dedicated blocking threads; frames are bridged into the
+        // single TurnEngine data-plane thread.
+        let tcp_listener_handle = if cfg.turn.allow_tcp_relay && !cfg.tls.enabled {
+            let tcp_addr = SocketAddr::new(listen_ip, cfg.server.listening_port);
+            match quickrelay_server::tcp_frontend::spawn_tcp_listener(
+                tcp_addr,
+                tcp_bridge.clone(),
+                bound_addr,
+            ) {
+                Ok(actual_addr) => {
+                    tracing::info!(turn_tcp = %actual_addr, "TURN TCP listener ready");
+                    true
                 }
                 Err(e) => {
-                    tracing::warn!(%tcp_addr, "TCP/TLS listener skipped: {e}");
+                    tracing::warn!(%tcp_addr, "TCP listener skipped: {e}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let _ = tcp_listener_handle;
+
+        // TLS listener (RFC 8326): load PEM material and terminate Rustls in
+        // the control-plane Tokio runtime; decrypted frames use the same
+        // engine bridge as plaintext TCP.
+        let tls_task = if cfg.turn.allow_tcp_relay && cfg.tls.enabled {
+            let cert_path = cfg.tls.cert_path.as_deref().unwrap_or_default();
+            let key_path = cfg.tls.key_path.as_deref().unwrap_or_default();
+            match quickrelay_server::tcp_frontend::load_tls_material(cert_path, key_path) {
+                Ok((certs, key)) => {
+                    let min_version = quickrelay_server::tls::TlsMinVersion::parse(
+                        &cfg.tls.tls_min_version,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    match quickrelay_server::tls::build_tls_server_config(certs, key, min_version) {
+                        Ok(server_config) => {
+                            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+                            let tls_addr =
+                                SocketAddr::new(listen_ip, cfg.tls.tls_listening_port);
+                            match quickrelay_server::tcp_frontend::spawn_tls_listener(
+                                tls_addr,
+                                acceptor,
+                                tcp_bridge.clone(),
+                                bound_addr,
+                            ) {
+                                Ok(handle) => {
+                                    tracing::info!(turn_tls = %tls_addr, "TURN TLS listener ready");
+                                    Some(handle)
+                                }
+                                Err(e) => {
+                                    tracing::warn!(%tls_addr, "TLS listener skipped: {e}");
+                                    None
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("TLS config rejected: {e}");
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("failed to load TLS cert/key: {e}");
                     None
                 }
             }
@@ -476,13 +696,36 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
 
         control.stop();
         serve.abort();
-        if let Some(t) = tcp_task {
+        stats_task.abort();
+        if let Some(t) = tls_task {
             t.abort();
         }
         Ok::<(), String>(())
     })?;
 
-    let _ = worker_handle.join();
+    for handle in worker_handles {
+        let _ = handle.join();
+    }
     tracing::info!("quickrelay unified mode stopped cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod worker_split_tests {
+    use super::split_relay_range;
+
+    #[test]
+    fn divides_range_without_overlap_or_gaps() {
+        let ranges = split_relay_range(49152, 49161, 3);
+        assert_eq!(ranges, vec![(49152, 49155), (49156, 49158), (49159, 49161)]);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1 + 1, pair[1].0);
+        }
+    }
+
+    #[test]
+    fn never_creates_more_workers_than_ports() {
+        assert_eq!(split_relay_range(50000, 50001, 8), vec![(50000, 50000), (50001, 50001)]);
+        assert!(split_relay_range(50001, 50000, 4).is_empty());
+    }
 }

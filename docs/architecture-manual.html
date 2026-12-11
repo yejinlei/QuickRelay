@@ -81,23 +81,144 @@
 <div class="layout">
   <aside class="toc">
     <h4>架构目录</h4>
-    <a href="#sec-dual-plane">1. 双区线程隔离架构</a>
-    <a href="#sec-crates">2. 8-Crate 依赖边界</a>
-    <a href="#sec-hotpath">3. 亚毫秒级转发热路径原理</a>
-    <a href="#sec-cli">4. quickrelay CLI 参数参考</a>
-    <a href="#sec-wg-cli">5. wg-turn-proxy CLI 参数参考</a>
-    <a href="#sec-config">6. 全量 TOML 配置参数字典</a>
-    <a href="#sec-auth">7. 认证、Nonce 隔离与 SSRF 防护</a>
-    <a href="#sec-scale">8. Share-Nothing 多实例横向扩展</a>
-    <a href="#sec-control">9. 控制面 REST / 指标与热更新</a>
+    <a href="#sec-network">1. 网络架构总览：端口、协议与数据流</a>
+    <a href="#sec-dual-plane">2. 双区线程隔离架构</a>
+    <a href="#sec-crates">3. 8-Crate 依赖边界</a>
+    <a href="#sec-hotpath">4. 高并发与亚毫秒级热路径</a>
+    <a href="#sec-quickmeet">5. 与 QuickMeet 的配合（WebRTC 信令 / ICE）</a>
+    <a href="#sec-wg-topo">6. 与 WireGuard 的配合（wg-turn-proxy）</a>
+    <a href="#sec-coturn">7. 与 coturn 的对比与迁移</a>
+    <a href="#sec-cli">8. quickrelay CLI 参数参考</a>
+    <a href="#sec-wg-cli">9. wg-turn-proxy CLI 参数参考</a>
+    <a href="#sec-config">10. 全量 TOML 配置参数字典</a>
+    <a href="#sec-auth">11. 认证、Nonce 隔离与 SSRF 防护</a>
+    <a href="#sec-scale">12. Share-Nothing 多实例横向扩展</a>
+    <a href="#sec-control">13. 控制面 REST / 指标与热更新</a>
   </aside>
 
   <main>
     <h1>QuickRelay 架构原理与全量参数实现手册</h1>
     <p class="lead">深入解析 QuickRelay 数据面/控制面双区隔离、无锁分片状态机、Relay Socket 复用池（Allocate P99 821 µs）、ChannelData 零堆分配转发、WireGuard NAT 穿透以及每一个 CLI 参数、环境变量与 TOML 配置字段的底层实现。</p>
 
-    <!-- ==================== 1. 双区架构 ==================== -->
-    <h2 id="sec-dual-plane">1. 数据面 / 控制面双区线程隔离架构</h2>
+    <!-- ==================== 1. 网络架构总览 ==================== -->
+    <h2 id="sec-network">1. 网络架构总览：协议、端口、连接与数据流</h2>
+    <p class="lead" style="font-size:14.5px;color:#cbd5e1;">本章回答四个问题：<strong>监听什么协议和端口、谁会连进来、一个包在进程内怎么走、每一步对应哪条 RFC</strong>。后续章节再展开线程模型、模块边界、高并发优化、QuickMeet / WireGuard 集成、coturn 对比与集群模式。</p>
+
+    <h3>1.1 对外端口与协议清单</h3>
+    <p>QuickRelay 把端口分成三类：<strong>客户端接入端口</strong>（STUN/TURN）、<strong>中继出站端口段</strong>（Relay）、<strong>控制面端口</strong>（REST/指标/控制台）。三者不要混用防火墙规则。</p>
+    <table>
+      <thead><tr><th>端口 / 范围</th><th>传输协议</th><th>用途</th><th>配置项 / 默认值</th><th>RFC 依据</th></tr></thead>
+      <tbody>
+        <tr><td><code>3478/udp</code></td><td>UDP</td><td>STUN Binding、TURN Allocate / Refresh / CreatePermission / ChannelBind / Send indication，以及 ChannelData 媒体帧。<strong>WebRTC 与 wg-turn-proxy 的主入口。</strong></td><td><code>server.listening_port = 3478</code>；CLI <code>--listening-port</code></td><td>RFC 8489（STUN）、RFC 8656（TURN）、RFC 8445（ICE）</td></tr>
+        <tr><td><code>3478/tcp</code></td><td>TCP</td><td><strong>已支持</strong>：STUN Binding / ICE-TCP 与 TURN over TCP（Allocate/Refresh/Permission/ChannelBind、Send、ChannelData），16 位大端长度前缀成帧；TCP 上的 ChannelData 按 4 字节填充。</td><td><code>tls.enabled=false</code> 时与 UDP 同端口 <code>listening_port</code></td><td>RFC 6062（TURN TCP）、RFC 4571（长度前缀）、RFC 6544（ICE-TCP）</td></tr>
+        <tr><td><code>5349/tcp</code></td><td>TCP + TLS</td><td><strong>已支持</strong>：Rustls 终止 TLS（ALPN <code>stun.turn</code>），从 PEM 加载证书，解密后的帧复用同一 TURN 引擎；可配置 TLS 1.2/1.3 下限。</td><td><code>tls.tls_listening_port = 5349</code>；<code>tls.enabled=true</code> 且配置 <code>cert_path</code>/<code>key_path</code></td><td>RFC 8326（TURN over TLS）、RFC 8489</td></tr>
+        <tr><td><code>49152–57000/udp</code></td><td>UDP（出站）</td><td><strong>Relay 中继地址端口段</strong>：服务器代表客户端向 Peer 发送媒体、并接收 Peer 回包。每个 Allocation 分配其中一个 <code>(relay_ip, relay_port)</code>。云上必须对该段放行 UDP 入站（至少对目标 Peer 网段）。</td><td><code>turn.min_port = 49152</code>、<code>turn.max_port = 57000</code></td><td>RFC 8656 §6（ALLOCATE / RELAYED-ADDRESS）</td></tr>
+        <tr><td><code>9090/tcp</code></td><td>HTTP</td><td>控制面：<code>/metrics</code>、<code>/healthz</code>、<code>/readyz</code>、<code>/admin</code> 控制台、<code>/api/v1/*</code> 热更新 / ACL / drain / 压测。<strong>不应暴露公网。</strong></td><td><code>rest.bind_addr = "127.0.0.1:9090"</code></td><td>项目自有 REST 契约（非 IANA 协议）</td></tr>
+        <tr><td><code>51821/udp</code></td><td>UDP（本机）</td><td>仅 <code>wg-turn-proxy</code> 使用：WireGuard 把 <code>Endpoint</code> 指向 <code>127.0.0.1:51821</code>，代理把裸 WireGuard 报文封装成 ChannelData。<strong>不是 QuickRelay 服务端监听端口。</strong></td><td><code>wg-turn-proxy --listen 127.0.0.1:51821</code></td><td>RFC 8656 §12.4（ChannelData）+ WireGuard 自身协议</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>端口规划要点：</strong>① 3478 的 UDP/TCP 是两个独立 socket，防火墙需分别放行；② 5349 是 TCP/TLS，不是 UDP；③ Relay 端口段必须与实例一一对应、<strong>集群内不得重叠</strong>；④ 客户端看到的 <code>RELAYED-ADDRESS</code> 由 <code>turn.relay_ip</code> 决定，NAT/云主机场景必须填客户端与 Peer 可达的公网或内网地址，不能填 <code>127.0.0.1</code>（示例配置仅用于本机测试）。</div>
+
+    <h3>1.2 一张图看清网络拓扑</h3>
+    <pre><code>                    ┌──────────────────────────── 公网 / 企业网 ────────────────────────────┐
+                    │                                                                        │
+   WebRTC 浏览器 / App │            WireGuard 节点 A                WireGuard 节点 B             │
+   (QuickMeet 客户端)  │                 │                              │                       │
+        │  STUN/TURN  │                 │ Endpoint=127.0.0.1:51821     │ Endpoint=127.0.0.1:51821
+        │  UDP/TCP/TLS│                 ▼                              ▼                       │
+        │             │        wg-turn-proxy A                 wg-turn-proxy B                │
+        │             │                 │  TURN ChannelData(+4B)       │  TURN ChannelData(+4B)
+        ▼             │                 └──────────────┬───────────────┘                       │
+ ┌─────────────────────┴───────────────────────────────▼─────────────────────────────────────┐ │
+ │                          QuickRelay 实例（单进程）                                        │ │
+ │  接入 socket :3478/udp · :3478/tcp · :5349/tcp(TLS)                                       │ │
+ │        │  解析 STUN/TURN → 鉴权 → AllocShard 状态机 → Channel/Permission 决策               │ │
+ │        ▼                                                                                  │ │
+ │  Relay socket 池：relay_ip : 49152–57000/udp  ←──── Peer / 另一 WebRTC 端 / 对端 WG 节点     │ │
+ │  控制面 :9090/tcp（/metrics /readyz /admin /api/v1，仅内网）                               │ │
+ └──────────────────────────────────────────────────────────────────────────────────────────┘ │
+                    └────────────────────────────────────────────────────────────────────────┘</code></pre>
+
+    <h3>1.3 入站包在进程内的处理链路</h3>
+    <p>数据面只有一条主链路，UDP 与 TCP 的差别仅在「如何从字节流取出一条完整 STUN 消息」：</p>
+    <pre><code>UDP 网卡包
+  → mio::Poll 就绪（worker.rs，每线程独立 Poll）
+  → socket.recv_from() 写入线程本地 64 KB 缓冲（无每包 Vec 分配）
+  → BindingHandler::on_datagram / TurnEngine 分发
+  → protocol::message::parse()：校验 magic cookie、message-length、属性 TLV 与 padding
+  → 按 method/class 分发：
+       Binding        → binding 语义判定（XOR-MAPPED、CHANGE-REQUEST、ICE role conflict）
+       Allocate       → 认证 → AllocShard 创建/复用 allocation → PortPool 分配 relay 端口
+       Refresh        → 延长 allocation / permission / channel 生命周期
+       CreatePermission → 写入 peer 权限（默认 300s）
+       ChannelBind    → 建立 0x4000..=0x7FFF ↔ peer 五元组映射
+       Send indication→ 经 permission 校验后，从 relay socket 发给 peer
+       ChannelData    → 查 channel 映射，剥/封 4 字节头后直接转发
+  → 需要 HMAC/FINGERPRINT 的响应由 protocol::integrity / fingerprint 计算
+  → 复用同一 UDP socket 的 fd（clone_udp）回包，避免 SO_REUSEPORT 抢包
+  → relay 方向：relay socket send_to(peer)，或从 relay socket 收 peer 包后封装发给客户端</code></pre>
+    <p>TCP/TLS 路径在 <code>accept</code> 后多两层：<strong>TLS 记录层</strong>（仅 5349，<code>server/src/tls.rs</code> 的 <code>TlsReloader</code> / <code>TlsHandshake</code>）与 <strong>framing 层</strong>（<code>transport/src/framing.rs</code>：2 字节大端长度 + payload，处理半包/粘包）。之后进入与 UDP 相同的解析与状态机。RFC 4571 的长度前缀是 16 位，因此单条帧 payload 上限 65535 字节。</p>
+
+    <h3>1.4 两条媒体转发路径（必须区分）</h3>
+    <table>
+      <thead><tr><th>路径</th><th>客户端到服务器</th><th>服务器到 Peer</th><th>典型场景</th><th>协议依据</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Send / Data Indication</strong></td><td>STUN Send indication（方法 0x0016）或 Data indication（0x0017），内含 DATA 属性</td><td>从 relay socket 以裸 UDP 发出，源端口为 allocation 的 relay 端口</td><td>未建立 Channel、兼容性优先、少量包</td><td>RFC 8656 §12.3</td></tr>
+        <tr><td><strong>ChannelData</strong></td><td>4 字节头（channel number + length）+ 裸媒体，<strong>不是 STUN 消息</strong>，无 magic cookie</td><td>按 channel → peer 映射直接转发；反向同理封 4 字节头回客户端</td><td>WebRTC 媒体、wg-turn-proxy；省掉 STUN 属性开销，热路径零分配</td><td>RFC 8656 §12.4；通道号 0x4000–0x7FFF</td></tr>
+      </tbody>
+    </table>
+    <p>ChannelData 头在 UDP 与 TCP 下略有差异：TCP 模式在 ChannelData 之外还要套 RFC 4571 的 2 字节长度前缀。代码中 <code>encode_channel_data(channel, payload, tcp, out)</code> 的 <code>tcp</code> 参数即控制是否生成该外层长度。</p>
+
+    <h3>1.5 模块分工（按数据流顺序）</h3>
+    <table>
+      <thead><tr><th>层 / Crate</th><th>在网络链路中的职责</th><th>不允许做什么</th></tr></thead>
+      <tbody>
+        <tr><td><code>quickrelay-transport</code></td><td>socket 创建、<code>SO_REUSEPORT</code>、<code>mio</code> 事件循环、UDP 收发、TCP accept/半包粘包、RFC 4571 framing、relay socket 收发</td><td>不解析 STUN 语义、不做认证、不决定错误码</td></tr>
+        <tr><td><code>quickrelay-protocol</code></td><td>字节 ↔ 消息/属性、XOR 地址、HMAC-SHA1/SHA256、CRC32 Fingerprint、消息时序校验、响应构建</td><td>无 I/O、无锁、无会话状态</td></tr>
+        <tr><td><code>quickrelay-binding</code></td><td>Binding 请求的纯语义决策：是否回 XOR-MAPPED、CHANGE-REQUEST 换地址、ICE role conflict（487）</td><td>不依赖 protocol、不碰 socket</td></tr>
+        <tr><td><code>quickrelay-auth</code></td><td>long-term / ephemeral / static secret 凭证、Nonce 签发与防重放、恒定时间比较</td><td>不持有 allocation 表</td></tr>
+        <tr><td><code>quickrelay-core</code></td><td><code>AllocShard</code> 状态机、<code>PortPool</code>、permission/channel 映射、超时时间轮/最小堆、令牌桶限速、SSRF 目标校验、ChannelData 编解码</td><td>不做实际 socket I/O（只产出转发决策/字节）</td></tr>
+        <tr><td><code>quickrelay-server</code></td><td>唯一装配层：<code>TurnEngine</code>、<code>binding_chain</code>、<code>turn_tcp</code>、<code>tls</code>、CLI、控制面启动、<code>wg-turn-proxy</code> 二进制</td><td>不重复实现协议与状态机</td></tr>
+        <tr><td><code>quickrelay-config</code> / <code>quickrelay-metrics</code></td><td>静态配置与运行态覆盖；指标、健康检查、REST、<code>/admin</code></td><td>不进入每包转发路径</td></tr>
+      </tbody>
+    </table>
+
+    <h3>1.6 RFC 标准对照（实现以这些规范为准）</h3>
+    <table>
+      <thead><tr><th>RFC</th><th>主题</th><th>QuickRelay 中的落点</th></tr></thead>
+      <tbody>
+        <tr><td><strong>RFC 8489</strong></td><td>STUN 当前规范（取代 5389）</td><td>消息头、magic cookie、属性 TLV、MESSAGE-INTEGRITY / FINGERPRINT、401/420/438 等</td></tr>
+        <tr><td><strong>RFC 8656</strong></td><td>TURN 当前规范（取代 5766/6051）</td><td>Allocate/Refresh/Permission/Channel、RELAYED-ADDRESS、Send/Data indication、ChannelData、错误码 437/440/441/442/486/508</td></tr>
+        <tr><td><strong>RFC 8445</strong></td><td>ICE</td><td>PRIORITY / USE-CANDIDATE / ICE-CONTROLLED / CONTROLLING、role conflict 487（Binding 阶段）</td></tr>
+        <tr><td><strong>RFC 6062</strong></td><td>TURN over TCP</td><td>TCP 控制连接、Connect / ConnectionBind 等语义与 framing 衔接</td></tr>
+        <tr><td><strong>RFC 4571</strong></td><td>TCP 上的 16 位长度前缀分帧</td><td>TURN/TCP 与 ICE-TCP 共用的唯一 framing 实现</td></tr>
+        <tr><td><strong>RFC 6544</strong></td><td>ICE-TCP</td><td>TCP candidate 与同一套长度前缀；不另建 framing</td></tr>
+        <tr><td><strong>RFC 8326</strong></td><td>TURN over TLS</td><td>5349/tcp TLS 记录层与证书热重载</td></tr>
+        <tr><td><strong>RFC 7635</strong></td><td>TURN 的第三方授权 / OAuth 相关（项目矩阵关注其凭证与 TLS 场景）</td><td>ACCESS-TOKEN（0x001B）等属性码点；实际鉴权以 long-term / ephemeral static secret 为主</td></tr>
+        <tr><td><strong>RFC 6156</strong></td><td>TURN IPv6 扩展</td><td>IPv4/IPv6 双栈、REQUESTED-ADDRESS-FAMILY</td></tr>
+        <tr><td><strong>RFC 5780</strong></td><td>STUN NAT 行为发现</td><td>CHANGE-REQUEST（0x0003）A/B 位语义；注意 IANA 将该值标为 Reserved 属历史遗留</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>码点口径：</strong>属性码点以 <code>quickrelay-protocol/src/attribute.rs</code> 的 IANA 注册表核对值为准——<code>MESSAGE-INTEGRITY=0x0008</code>、<code>ERROR-CODE=0x0009</code>、<code>XOR-MAPPED-ADDRESS=0x0020</code>；<code>0x80xx</code> 只用于 comprehension-optional 属性（如 <code>FINGERPRINT=0x8028</code>、<code>ICE-CONTROLLED=0x8029</code>）。完整矩阵见 <a href="architecture-views.html" style="color:var(--accent)">4+1 视图</a> 与 <code>docs/architecture/protocol-matrix.md</code>。</div>
+
+    <h3>1.7 实现成熟度与已知边界（务必与能力宣传一起阅读）</h3>
+    <p>本手册区分「协议/模块已具备」与「端到端链路已完整」。截至当前代码状态：</p>
+    <table>
+      <thead><tr><th>能力</th><th>状态</th><th>说明 / 部署建议</th></tr></thead>
+      <tbody>
+        <tr><td>UDP STUN Binding + TURN 中继主链路</td><td><strong>完整可用</strong></td><td>Allocate / Refresh / Permission / ChannelBind / Send / ChannelData 与 relay 收发已打通，是 WebRTC 与 wg-turn-proxy 的主路径。</td></tr>
+        <tr><td>轻量 Worker 模式的 TCP / ICE-TCP</td><td><strong>可用</strong></td><td>未传 <code>--config</code> 时，<code>transport</code> worker 支持 TCP framing、半开连接回收与 Binding 应答。</td></tr>
+        <tr><td>统一模式（<code>--config</code>）的 TURN over TCP / TLS</td><td><strong>已打通（本次补齐）</strong></td><td>TCP 前端按 RFC 4571 成帧，经通道把报文送入 TurnEngine；TLS 前端完成 Rustls 握手后复用同一链路。连接关闭时释放其 allocation。注意：RFC 6062 的 Connect/ConnectionBind 专用 TCP 中继语义仍以协议矩阵为准，当前覆盖的是「客户端经 TCP 收发 TURN 消息与 ChannelData、relay 侧走 UDP」的主路径。</td></tr>
+        <tr><td>多 Worker / <code>num_workers=0</code></td><td><strong>已接线（Unix）</strong></td><td><code>num_workers=0</code> 按可用并行度启动；每个 worker 设置 <code>SO_REUSEPORT</code> 并分得互不重叠的 relay 子段，总/每用户 allocation 配额按 worker 数均分。TCP/TLS 由主 worker 的桥接承接。Windows 不支持该内核哈希语义，固定 1 个数据面 worker；需要横向扩展时用多实例。</td></tr>
+        <tr><td>REST <code>max_bps</code> 热更新</td><td><strong>已接入（本次修复）</strong></td><td>控制面每秒把快照同步到数据面，作用于<strong>之后新建</strong>的 Allocation；已有 Allocation 保留创建时的限速器。</td></tr>
+        <tr><td>REST drain</td><td><strong>已联动（本次修复）</strong></td><td><code>POST /api/v1/drain</code> 同时翻转 <code>/readyz</code> 与数据面 drain 开关；配置 <code>alternate_server</code> 时新 Allocate 走 300。</td></tr>
+        <tr><td><code>allow_udp_relay</code> / <code>allow_tcp_relay</code> / 日志级别 / 指标开关热更新</td><td><strong>部分仅存储与读回</strong></td><td>这些键可通过 REST 修改并在 <code>GET /config</code> 看到，但数据面尚未全部消费（尤其 UDP 转发开关与运行时日志级别）；需要即时生效时以重启/外围防火墙为准。</td></tr>
+        <tr><td>数据面计数到 <code>/metrics</code></td><td><strong>已打通（本次修复）</strong></td><td>控制面每秒把 <code>TurnCounters</code> 同步到 Prometheus 注册表；此前指标会一直为 0。</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ==================== 2. 双区架构 ==================== -->
+    <h2 id="sec-dual-plane">2. 数据面 / 控制面双区线程隔离架构</h2>
     <p>QuickRelay 刻意避免在媒体转发热路径上引入 <code>tokio</code> 异步调度器与全局锁：数据面使用纯同步 OS 线程 + <code>mio::Poll</code>（Linux epoll / macOS kqueue / Windows IOCP）+ <code>SO_REUSEPORT</code>，控制面则运行在独立的 <code>tokio</code> + <code>axum</code> 运行时中，两者仅通过原子指标与轻量读快照交互，保证高并发控制面 API 查询或压测绝不抖动媒体转发延迟。</p>
     <pre><code>┌──────────────────────────────────────────────────────────────────────────┐
 │                         quickrelay (单进程双区架构)                       │
@@ -117,7 +238,7 @@
 └──────────────────────────────────────────────────────────────────────────┘</code></pre>
 
     <!-- ==================== 2. 8-Crate 拓扑 ==================== -->
-    <h2 id="sec-crates">2. 8-Crate Workspace 拓扑与依赖隔离边界</h2>
+    <h2 id="sec-crates">3. 8-Crate Workspace 拓扑与依赖隔离边界</h2>
     <table>
       <thead><tr><th>Crate</th><th>核心职责</th><th>架构硬约束</th></tr></thead>
       <tbody>
@@ -133,7 +254,7 @@
     </table>
 
     <!-- ==================== 3. 热路径原理 ==================== -->
-    <h2 id="sec-hotpath">3. 亚毫秒级转发热路径与核心工程优化</h2>
+    <h2 id="sec-hotpath">4. 高并发与亚毫秒级转发热路径</h2>
     <ul>
       <li><strong>Relay Socket 复用池（<code>idle_relays</code>）</strong>：每次 <code>Allocate</code> 请求若向内核执行 <code>socket() + bind()</code> 系统调用，高并发下 P99 延迟可达 1.16 ms。QuickRelay 在释放 Allocation 时将已绑定的 UDP Relay Socket 归还至容量 512 的空闲复用池，使 Release 模式下 Allocate UDP 实测降至 <strong>P50 = 351 µs，P99 = 821 µs（&lt; 1 ms）</strong>。</li>
       <li><strong>ChannelData 零每包堆分配</strong>：Worker 线程在栈上持有固定 64 KB 缓冲区，收到 <code>0x4000..=0x7FFF</code> 帧时直接原地切片剥离/封装 4 字节 ChannelData 头并转发，单包零 <code>Vec</code> 分配。</li>
@@ -141,16 +262,94 @@
       <li><strong>Linux <code>SO_REUSEPORT</code> 回包修复（<code>Worker::clone_udp()</code>）</strong>：早期若在同端口新绑定回包 Socket，Linux 内核会把 ~50% 入站包哈希到回包 Socket 导致丢包。改为通过 <code>socket2::SockRef::try_clone()</code> 复制现有 fd 发送响应，彻底消除抢包。</li>
     </ul>
 
-    <!-- ==================== 4. quickrelay CLI 参数 ==================== -->
-    <h2 id="sec-cli">4. <code>quickrelay</code> CLI 命令行与环境变量参考</h2>
+    <!-- ==================== 5. QuickMeet 配合 ==================== -->
+    <h2 id="sec-quickmeet">5. 与 QuickMeet 的配合：WebRTC 信令、ICE 选路与临时凭证</h2>
+    <p>QuickMeet 负责<strong>会议业务与信令</strong>（房间、SDP 交换、ICE candidate 下发），QuickRelay 负责<strong>媒体传输底座</strong>（NAT 映射、TURN 中继、鉴权与限流）。两者不是强耦合的集群成员，而是通过标准 WebRTC 信令与 HTTP 观测接口协作。</p>
+    <pre><code>浏览器/App                QuickMeet 信令服务 (:8081)              QuickRelay 集群
+    │  加入房间 / SDP offer      │                                    │
+    │ ─────────────────────────►│                                    │
+    │                           │ ① GET /readyz、/metrics 选最低负载实例│
+    │                           │ ────────────────────────────────────►│ :9090
+    │                           │ ② 用 static_auth_secret 签发 Ephemeral│
+    │                           │    临时用户名/凭证（HMAC-SHA1）       │
+    │  下发 ICE servers:         │                                    │
+    │  turn:host:3478?transport=udp/tcp, turns:host:5349             │
+    │  username=timestamp:user, credential=...                       │
+    │ ◄─────────────────────────│                                    │
+    │                                                               │
+    │ ③ ICE: STUN Binding / Allocate / CreatePermission / ChannelBind│
+    │ ──────────────────────────────────────────────────────────────►│ :3478
+    │ ④ 媒体经 ChannelData 中继到对端 / 其他 SFU 或 Peer               │
+    │ ◄══════════════════════ RTP/RTCP 媒体 ═════════════════════════►│ relay 端口段</code></pre>
+    <h3>5.1 三个协作接口</h3>
+    <table>
+      <thead><tr><th>接口</th><th>方向</th><th>作用</th><th>注意事项</th></tr></thead>
+      <tbody>
+        <tr><td><code>turn:</code> / <code>turns:</code> ICE server 配置</td><td>QuickMeet → 客户端</td><td>告知客户端 TURN 地址、传输协议与临时凭证</td><td>UDP/TCP 用 3478，TLS 用 5349；证书域名需与 <code>turns:</code> host 匹配</td></tr>
+        <tr><td>Ephemeral 凭证（<code>static_auth_secret</code>）</td><td>QuickMeet 签发 → QuickRelay 校验</td><td>无需在 QuickRelay 维护每个会议用户；用户名通常为 <code>过期时间戳:用户ID</code>，密码为 HMAC-SHA1(base64)</td><td>两边密钥必须完全一致；时钟需 NTP 同步；过期后返回 401，客户端重新取凭证</td></tr>
+        <tr><td><code>/readyz</code> + <code>/metrics</code></td><td>QuickMeet → QuickRelay</td><td>选择健康且负载较低的实例、做摘流</td><td><code>/readyz</code> 在 drain 时 503；<code>quickrelay_allocations_active</code> 等指标用于选路</td></tr>
+      </tbody>
+    </table>
+    <p>本地联调可运行 <code>scripts/start-stack.ps1</code>：同时拉起 QuickRelay（TURN + <code>/admin</code>）与 QuickMeet 信令（<code>:8081</code>）。生产上建议由 QuickMeet 的调度层或独立负载均衡完成实例选择，而不是让客户端固定写死某一台。</p>
+
+    <!-- ==================== 6. WireGuard 配合 ==================== -->
+    <h2 id="sec-wg-topo">6. 与 WireGuard 的配合：wg-turn-proxy 把 UDP 隧道套进 TURN</h2>
+    <p>WireGuard 本身只做 UDP 封装，遇到对称 NAT、UDP 被封或双方无法直连时需要中继。<code>wg-turn-proxy</code> 是随 QuickRelay 发布的轻量用户态代理：对本机 WireGuard 表现为一个普通 UDP 端点，对 QuickRelay 则表现为标准 TURN 客户端。</p>
+    <pre><code>节点 A WireGuard                节点 A wg-turn-proxy                         QuickRelay
+ 10.66.0.1/24        UDP 裸包      127.0.0.1:51821                               :3478/udp
+ MTU 1380  ─────────────────────►  │ Allocate/CreatePermission/ChannelBind ─────► │
+ Endpoint=127.0.0.1:51821          │ ChannelData(channel=0x4000, +4B) ──────────► │ relay socket
+                                   │ ◄────────────── ChannelData ───────────────── │
+                                                                                  │
+节点 B WireGuard                节点 B wg-turn-proxy                            │
+ 10.66.0.2/24  ◄── 解包还原 ────  │ ◄──── ChannelData(+4B) ────────────────────────┘
+ Endpoint=127.0.0.1:51821          │ ──── ChannelData ────────────────────────────►</code></pre>
+    <h3>6.1 建立步骤与关键参数</h3>
+    <ol>
+      <li>QuickRelay 配置 <code>[auth]</code> 用户或 <code>static_auth_secret</code>，并确保 <code>turn.relay_ip</code> 是对端可达地址、relay 端口段已放行。</li>
+      <li>节点 A 启动代理：<code>wg-turn-proxy --turn-server &lt;QR&gt;:3478 --username &lt;u&gt; --password &lt;p&gt; --listen 127.0.0.1:51821 --peer-relay &lt;B 的 relay 地址&gt;</code>，从日志取得本节点 <code>allocated_relay</code>。</li>
+      <li>节点 B 对称启动，并把 A 的 <code>allocated_relay</code> 填入自己的 <code>--peer-relay</code>；两端互相交换 relay 地址后通道建立。</li>
+      <li>WireGuard 配置：<code>Endpoint = 127.0.0.1:51821</code>、<code>MTU = 1380</code>、<code>PersistentKeepalive = 25</code>。MTU 下调用于预留 ChannelData 头与外层 UDP/IP 开销，避免分片。</li>
+    </ol>
+    <div class="callout"><strong>边界：</strong>每个 <code>wg-turn-proxy</code> 进程面向一个对端 relay 地址和一个 channel；它不是 WireGuard 的多对多路由替代。多对多组网应为每个 Peer 启独立代理/端口，或由上层编排。代理内部会定期 <code>Refresh</code>，但 WireGuard 的 <code>PersistentKeepalive</code> 仍建议开启以维持 NAT 映射。</div>
+
+    <!-- ==================== 7. coturn 对比 ==================== -->
+    <h2 id="sec-coturn">7. 与 coturn 的对比：定位、协议、性能与迁移</h2>
+    <p>coturn 是成熟的 C 语言 TURN/STUN 实现，覆盖大量历史扩展与操作系统平台；QuickRelay 的目标是<strong>在 WebRTC 主路径上以 Rust 安全性和可观测性提供 coturn 兼容替代</strong>，并针对私有云/容器化部署简化配置。二者不是「功能完全一一等价」的关系，迁移前应核对自己用到的扩展。</p>
+    <table>
+      <thead><tr><th>维度</th><th>coturn</th><th>QuickRelay</th><th>迁移/选型提示</th></tr></thead>
+      <tbody>
+        <tr><td>实现语言与许可</td><td>C；开源许可需遵循其项目条款，历史上还涉及 MySQL/Redis 等可选后端</td><td>Rust；零 GPL 依赖，协议栈自研，仅复用 HMAC/SHA 等基础密码学库</td><td>有合规或二次分发审计要求时重点核对依赖清单</td></tr>
+        <tr><td>核心协议</td><td>RFC 5766/8656 体系及大量历史扩展，覆盖广</td><td>RFC 8489/8656 主线 + ICE、TURN TCP/TLS、IPv6、CHANGE-REQUEST 等；以 <code>protocol-matrix.md</code> 勾选为准</td><td>若依赖 Coturn 专有的老旧 draft、特定数据库/CLI 行为，需逐项做互操作测试</td></tr>
+        <tr><td>数据面模型</td><td>多线程/多进程与内部 relay 架构，功能全面</td><td>同步 OS 线程 + <code>mio</code> + <code>SO_REUSEPORT</code>，per-shard 状态、relay socket 复用、ChannelData 零每包分配</td><td>QuickRelay 面向 500 路/2 Gbps、单实例约 5,000 allocation 的设计余量；不要把余量当硬上限</td></tr>
+        <tr><td>实测延迟</td><td>取决于版本与调优，需在同机同网络自测</td><td>项目基准：Allocate UDP P50 ≈ 351 µs、P99 ≈ 821 µs（Release、本机回环/基准环境，非 SLA）</td><td>跨机、TLS、高丢包场景需重新压测；TCP/TLS 的 P99 目标与 UDP 不同</td></tr>
+        <tr><td>配置模型</td><td><code>turnserver.conf</code> 伪 INI + 大量 CLI 选项，生态资料多</td><td>TOML + clap，常用 coturn 参数名保持映射（<code>listening-port</code>、<code>min-port</code>、<code>static-auth-secret</code> 等）</td><td>不支持的 coturn 指令不能盲目照搬；以第 10 章字段表为准</td></tr>
+        <tr><td>动态管控</td><td>依赖管理协议/外部工具与部分重载机制</td><td>内置 REST + <code>/admin</code>：运行期限速/ACL/开关/凭证覆盖、单键回滚、drain、内置压测</td><td>运行期修改仅内存生效，重启回落到 TOML；凭证类回滚返回 409</td></tr>
+        <tr><td>可观测性</td><td>日志、统计 CLI、Prometheus 需额外 exporter/配置</td><td>原生 <code>/metrics</code>、<code>/readyz</code>、结构化日志与 Grafana 面板</td><td>指标名采用 <code>quickrelay_*</code>，不能直接复用 coturn 的 dashboard 查询</td></tr>
+        <tr><td>集群/共享状态</td><td>支持部分外部存储与多实例部署方式（依版本/编译选项）</td><td><strong>Share-Nothing</strong>：实例间不同步 allocation/nonce，不靠 Redis/DB；上游调度 + 300 重定向 + drain</td><td>不支持连接迁移与 relay 端口段共享；实例故障后客户端重新 ICE/TURN</td></tr>
+        <tr><td>典型附加能力</td><td>长期维护的 NAT 行为发现、多种数据库、TURN REST API 等</td><td>QuickMeet 临时凭证联动、wg-turn-proxy、SSRF 目标防护、端口段冲突启动自检</td><td>WireGuard over TURN 是 QuickRelay 的场景化工具，不是 coturn 自带等价物</td></tr>
+      </tbody>
+    </table>
+    <h3>7.1 从 coturn 迁移的检查清单</h3>
+    <ol>
+      <li><strong>端口</strong>：确认 3478/udp、3478/tcp、5349/tcp 与 relay 段在防火墙/安全组的映射；云主机填正确的 <code>relay_ip</code>。</li>
+      <li><strong>认证</strong>：对齐 <code>realm</code>、<code>static_auth_secret</code>、长期用户与 <code>auth_namespace</code>；用 QuickMeet 实际签发的凭证做一次 Allocate 验证。</li>
+      <li><strong>互操作</strong>：用现有客户端（Chrome/Firefox、webrtc-rs、coturn 的 <code>turnutils_uclient</code>）验证 UDP/TCP/TLS、ChannelData、Refresh、Permission、ICE 角色冲突。</li>
+      <li><strong>容量</strong>：按「实例数 × 单实例实测容量」规划；relay 端口段按实例切分且不重叠。</li>
+      <li><strong>观测</strong>：替换 Prometheus 查询与告警中的指标名，接入 <code>/readyz</code> 到负载均衡健康检查。</li>
+      <li><strong>灰度</strong>：先让少量 ICE candidate 指向 QuickRelay，观察 401/403/420/437/441/486/508 与中继字节数，再逐步替换 coturn。</li>
+    </ol>
+
+    <!-- ==================== 8. quickrelay CLI 参数 ==================== -->
+    <h2 id="sec-cli">8. <code>quickrelay</code> CLI 命令行与环境变量参考</h2>
     <p>定义于 <code>crates/quickrelay-server/src/main.rs::Cli</code>：</p>
     <table>
       <thead><tr><th>参数 / 环境变量</th><th>类型 / 默认值</th><th>详细作用与原理</th></tr></thead>
       <tbody>
-        <tr><td><code>--config &lt;PATH&gt;</code></td><td><code>Option&lt;String&gt;</code></td><td>指定 TOML 配置文件路径。传入后启用<strong>完整生产模式</strong>：启动 <code>TurnEngine</code>（UDP/TCP/TLS TURN 中继）+ 控制面（<code>/admin</code>、<code>/metrics</code>、<code>/readyz</code>、REST API）。未传时进入轻量 STUN Binding + ICE-TCP 模式。</td></tr>
+        <tr><td><code>--config &lt;PATH&gt;</code></td><td><code>Option&lt;String&gt;</code></td><td>指定 TOML 配置文件路径。传入后启用<strong>统一模式</strong>：启动 UDP/TCP/TLS TURN 中继（实现边界见 §1.7）+ 控制面（<code>/admin</code>、<code>/metrics</code>、<code>/readyz</code>、REST API）。未传时进入轻量 STUN Binding + ICE-TCP 模式。</td></tr>
         <tr><td><code>--listening-ip &lt;ADDR&gt;</code></td><td><code>Vec&lt;IpAddr&gt;</code> (<code>0.0.0.0</code>)</td><td>STUN/TURN 监听 IP 地址，可重复多次以同时绑定多张网卡。</td></tr>
-        <tr><td><code>--listening-port &lt;PORT&gt;</code></td><td><code>u16</code> (<code>3478</code>)</td><td>UDP 与 TCP（RFC 6062/4571 长度前缀成帧）共用监听端口；填 `0` 由操作系统自动分配。</td></tr>
-        <tr><td><code>--workers &lt;N&gt;</code></td><td><code>usize</code> (<code>1</code>)</td><td>每个监听地址启动的 <code>SO_REUSEPORT</code> Worker 线程数。</td></tr>
+        <tr><td><code>--listening-port &lt;PORT&gt;</code></td><td><code>u16</code> (<code>3478</code>)</td><td>UDP 与明文 TCP（RFC 4571 长度前缀成帧）共用监听端口；填 <code>0</code> 由操作系统自动分配。TLS 使用独立的 <code>tls.tls_listening_port</code>（默认 5349）。</td></tr>
+        <tr><td><code>--workers &lt;N&gt;</code></td><td><code>usize</code> (<code>1</code>)</td><td><strong>仅轻量 Binding/ICE-TCP 模式</strong>：每个监听地址启动的 <code>SO_REUSEPORT</code> Worker 线程数。统一 TURN 模式使用配置文件 <code>server.num_workers</code>（0=按可用并行度，Unix 生效；Windows 固定 1，见 §1.7）。</td></tr>
         <tr><td><code>--udp-rbuf-size &lt;OCTETS&gt;</code></td><td><code>usize</code> (<code>4194304</code> / 4MB)</td><td>每个 Worker 的内核 UDP <code>SO_RCVBUF</code> 接收缓冲区字节数，降低突发视频关键帧丢包。</td></tr>
         <tr><td><code>--shutdown-after &lt;SECS&gt;</code></td><td><code>Option&lt;u64&gt;</code></td><td>运行指定秒数后自动优雅退出，专用于自动化冒烟与性能基准压测。</td></tr>
         <tr><td><code>RUST_LOG</code> (环境变量)</td><td><code>info</code> / <code>debug</code></td><td>控制 <code>tracing</code> 日志过滤级别（例如 <code>RUST_LOG=quickrelay_server=debug</code>）。</td></tr>
@@ -158,7 +357,7 @@
     </table>
 
     <!-- ==================== 5. wg-turn-proxy CLI 参数 ==================== -->
-    <h2 id="sec-wg-cli">5. <code>wg-turn-proxy</code>（WireGuard TURN 穿透代理）CLI 参数参考</h2>
+    <h2 id="sec-wg-cli">9. <code>wg-turn-proxy</code>（WireGuard TURN 穿透代理）CLI 参数参考</h2>
     <p>定义于 <code>crates/quickrelay-server/src/bin/wg_turn_proxy.rs</code>，用于将 WireGuard UDP 流量封装为 RFC 5766 4 字节头 ChannelData 穿透双端对称 NAT 与企业防火墙：</p>
     <table>
       <thead><tr><th>CLI 参数</th><th>类型 / 默认值</th><th>详细作用与原理</th></tr></thead>
@@ -173,7 +372,7 @@
     </table>
 
     <!-- ==================== 6. 全量 TOML 参数字典 ==================== -->
-    <h2 id="sec-config">6. 全量 TOML 静态配置参数字典（<code>QuickRelayConfig</code> 6 大分段）</h2>
+    <h2 id="sec-config">10. 全量 TOML 静态配置参数字典（<code>QuickRelayConfig</code> 6 大分段）</h2>
     <p>所有结构体均带有 <code>#[serde(deny_unknown_fields)]</code> 强约束，拼写错误在启动期即刻拦截（定义于 <code>crates/quickrelay-config/src/lib.rs</code>）：</p>
 
     <h3>6.1 <code>[server]</code> — 实例标识与内核缓冲</h3>
@@ -223,22 +422,54 @@
     </table>
 
     <!-- ==================== 7. 安全与认证 ==================== -->
-    <h2 id="sec-auth">7. 认证机制、Nonce 隔离与 SSRF 内网防护</h2>
+    <h2 id="sec-auth">11. 认证机制、Nonce 隔离与 SSRF 内网防护</h2>
     <ul>
       <li><strong>三模式鉴权与恒定时间比对</strong>：支持 RFC 5389 Long-term MD5、RFC 8489 SHA-256、coturn 风格 Ephemeral 临时凭证（<code>timestamp:user</code> + <code>HMAC-SHA1</code>）。所有 MAC 校验均使用 <code>subtle::ConstantTimeEq</code> 消除侧信道计时泄漏。</li>
       <li><strong>SSRF 守卫</strong>：在 <code>CreatePermission</code> 与 <code>ChannelBind</code> 阶段，<code>quickrelay-core</code> 自动拦截指向云元数据网段 <code>169.254.0.0/16</code>、多播地址与受限地址的中继目标，并按 RFC 6156 拦截跨地址族（IPv4/IPv6）非法请求（返回 <code>440 Address Family not Supported</code>）。</li>
     </ul>
 
-    <!-- ==================== 8. 横向扩展 ==================== -->
-    <h2 id="sec-scale">8. Share-Nothing 多实例横向扩展原理</h2>
-    <p>QuickRelay 摒弃了跨节点同步 Allocation 状态的复杂设计，以整实例为最小扩容单元：</p>
+    <!-- ==================== 12. 集群模式 ==================== -->
+    <h2 id="sec-scale">12. 集群模式：Share-Nothing 多实例横向扩展</h2>
+    <p>QuickRelay 的「集群」不是带中心协调、一致性哈希或状态复制的强一致集群，而是<strong>一组对等、互不共享 TURN 状态的独立实例</strong>，由 QuickMeet 调度层、DNS、GSLB 或四层负载均衡把客户端分配到不同实例。这样数据面不需要跨节点锁与状态同步，单包路径仍然只访问本进程的 AllocShard。</p>
+    <pre><code>                    QuickMeet 调度 / LB（按 /readyz + /metrics 选路）
+        ┌──────────────────────┬──────────────────────┬──────────────────────┐
+        ▼                      ▼                      ▼                      ▼
+  QuickRelay #1          QuickRelay #2          QuickRelay #3          QuickRelay #N
+  instance_id=qr-1       instance_id=qr-2       instance_id=qr-3       ...
+  relay 49152–51999      relay 52000–53999      relay 54000–55999      段互斥
+  nonce salt #1          nonce salt #2          nonce salt #3
+  alloc/perm/channel     alloc/perm/channel     alloc/perm/channel
+  全部进程内、不复制      全部进程内、不复制      全部进程内、不复制
+        │                      │                      │
+        └──────────────► Peer / WebRTC 对端 / WireGuard 节点 ◄──────────────┘</code></pre>
+    <h3>12.1 节点配置规则</h3>
+    <table>
+      <thead><tr><th>项目</th><th>要求</th><th>原因</th></tr></thead>
+      <tbody>
+        <tr><td><code>instance_id</code> / <code>auth_namespace</code></td><td>每节点唯一且稳定；凭证与 nonce 命名空间按规划隔离</td><td>nonce 含实例标识与 salt，跨实例不可重放；日志/指标可区分节点</td></tr>
+        <tr><td>relay 端口段</td><td>把总段切成互不重叠的子段，例如 #1 49152–51999、#2 52000–53999；<code>peer_relay_ranges</code> 声明其他实例段用于启动冲突检查</td><td>同一 <code>(relay_ip, relay_port)</code> 若属于两个进程，Peer 回包会打到错误 allocation，破坏中继唯一性</td></tr>
+        <tr><td><code>relay_ip</code></td><td>每节点填本节点对 Peer 可达的地址；若各节点有独立公网 IP，通常各不相同</td><td>RELAYED-ADDRESS 必须让 Peer 能把媒体发回正确节点</td></tr>
+        <tr><td><code>alternate_server</code></td><td>配置一个可承接新会话的对等实例地址（或由调度器决定）</td><td>实例满载或 drain 时，新 Allocate 返回 <code>300 Try Alternate</code>，引导客户端改连其他节点</td></tr>
+        <tr><td>认证密钥</td><td>QuickMeet 签发 Ephemeral 凭证时，所有节点共享同一 <code>static_auth_secret</code>（或按命名空间分发）</td><td>客户端可能被调度到任一节点；密钥不一致会导致部分节点 401</td></tr>
+        <tr><td>健康检查</td><td>LB 探测 <code>/readyz</code>，指标采集 <code>/metrics</code>；控制面只在内网开放</td><td>及时摘除 drain/故障节点，按 allocation 数与带宽做负载判断</td></tr>
+      </tbody>
+    </table>
+    <h3>12.2 扩容、摘除与故障行为</h3>
     <ol>
-      <li>每台实例分配独立的 <code>instance_id</code>、互斥的 <code>min_port..=max_port</code> 与独立 Nonce 盐值，消除一切跨机锁竞争；</li>
-      <li>运维下线升级时调用 <code>POST /api/v1/drain</code>：实例 <code>/readyz</code> 立即返回 <code>503</code>，新 <code>Allocate</code> 请求收到 <code>300 Try Alternate</code> 重定向至 <code>alternate_server</code>，存量通话不受任何影响直至自然结束。</li>
+      <li><strong>扩容</strong>：启动新实例并分配新的 relay 子段 → 加入 LB/调度器 → <code>/readyz</code> 通过后接收新会话。容量近似线性叠加：<code>总容量 = 实例数 × 单实例实测容量</code>。</li>
+      <li><strong>优雅 drain</strong>：调用 <code>POST /api/v1/drain</code>（或等效运维操作）→ <code>/readyz</code> 返回 503，LB 停止派发新连接；新 Allocate 在配置了 <code>alternate_server</code> 时收到 <code>300</code>，否则在满载/排空策略下收到 <code>508</code>；<strong>已有 allocation 与媒体转发继续保留</strong>，直到通话结束或 Lifetime 到期，再下线进程。</li>
+      <li><strong>实例故障</strong>：该节点上的 allocation / permission / channel / nonce 表全部丢失，<strong>不能迁移到其他节点</strong>；客户端 ICE 检查失败后重新收集 candidate、重新 Allocate（与 coturn 单机故障行为一致）。</li>
     </ol>
+    <h3>12.3 明确不支持的三件事</h3>
+    <ul>
+      <li><strong>不复制会话状态</strong>：allocation、permission、channel、限速桶、nonce 防重放表均不在实例间同步，也不依赖 Redis/数据库。</li>
+      <li><strong>不支持连接/分配迁移</strong>：不能把运行中的 TURN allocation 从 A 无缝搬到 B；扩缩容只影响新建会话， drain 依靠存量自然结束。</li>
+      <li><strong>不共享 relay 端口段</strong>：运行期不合并端口段；重叠配置应在启动自检或部署编排阶段被拒绝。</li>
+    </ul>
+    <div class="callout"><strong>容量口径：</strong>单实例约 5,000 allocation / &lt; 16 MB 状态表是 10× 抗突发设计余量，不是集群上限，也不是「单机 20 万并发」承诺。500 路视频 → 1 实例；2,500 路 → 约 5 实例（每实例按 500 路规划并保留余量），实际以压测拐点和带宽为准。</div>
 
     <!-- ==================== 9. 控制面与热更新 ==================== -->
-    <h2 id="sec-control">9. 控制面 REST API、<code>/admin</code> 控制台与内存热更新</h2>
+    <h2 id="sec-control">13. 控制面 REST API、<code>/admin</code> 控制台与内存热更新</h2>
     <p><code>RuntimeConfigStore</code> 允许在不停机情况下动态调整限速、ACL 黑白名单、UDP/TCP 转发开关，且所有运行期补丁严格<strong>不修改磁盘 TOML 文件</strong>、支持按单键一键回滚（同时对正在生效的凭证回滚返回 <code>409 Conflict</code> 防止误断在线会话）。内置 <code>/admin</code> 暗黑控制台可直接执行 ACL 管控、优雅排空与内置性能自压测（<code>/api/v1/perf/run</code>）。</p>
   </main>
 </div>

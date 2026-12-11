@@ -26,6 +26,8 @@ quickrelay-core = { workspace = true }
 quickrelay-config = { workspace = true }
 quickrelay-metrics = { workspace = true }
 rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 # The same socket types the handler clones from the worker.

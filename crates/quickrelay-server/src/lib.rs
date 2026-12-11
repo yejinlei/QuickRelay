@@ -12,6 +12,7 @@
 //! types is allowed in exactly that one file.
 
 pub mod binding_chain;
+pub mod tcp_frontend;
 pub mod tls;
 pub mod turn_engine;
 pub mod turn_tcp;

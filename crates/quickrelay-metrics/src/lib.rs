@@ -78,6 +78,10 @@ pub struct ControlPlaneState {
     pub access_policy: RwLock<AccessPolicy>,
     /// Seen HMAC signatures `(sig -> expiry_secs)` to reject replays with 403.
     seen_signatures: Mutex<HashMap<String, u64>>,
+    /// Optional hook that propagates drain state to the data plane (TURN engine).
+    /// Without this, `POST /api/v1/drain` only flips `/readyz` and new Allocate
+    /// requests would keep being admitted.
+    drain_hook: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
 }
 
 impl ControlPlaneState {
@@ -94,7 +98,17 @@ impl ControlPlaneState {
             rest_config,
             access_policy: RwLock::new(AccessPolicy::default()),
             seen_signatures: Mutex::new(HashMap::new()),
+            drain_hook: Mutex::new(None),
         })
+    }
+
+    /// Install the data-plane drain bridge. The hook is invoked whenever
+    /// `POST /api/v1/drain` changes the desired drain state.
+    pub fn set_drain_hook<F>(&self, hook: F)
+    where
+        F: Fn(bool) + Send + Sync + 'static,
+    {
+        *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Dual authentication check (architecture.md §9.5 / YEJ-153):
@@ -364,6 +378,9 @@ async fn post_drain(
     }
     let enable = matches!(body.trim(), "true" | "1" | "on");
     st.metrics.draining.store(enable, Ordering::Relaxed);
+    if let Some(hook) = st.drain_hook.lock().unwrap().as_ref() {
+        hook(enable);
+    }
     st.metrics.config_changes_total.fetch_add(1, Ordering::Relaxed);
     (
         StatusCode::OK,
@@ -420,6 +437,36 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn drain_endpoint_invokes_the_data_plane_hook() {
+        let cfg = QuickRelayConfig::default();
+        let runtime = Arc::new(RuntimeConfigStore::from_config(&cfg));
+        let metrics = Arc::new(MetricsRegistry::new(5000));
+        let rest = RestConfig {
+            enabled: true,
+            ..RestConfig::default()
+        };
+        let state = ControlPlaneState::new("relay-1", metrics, runtime, rest);
+        let observed = Arc::new(AtomicBool::new(false));
+        let observed_hook = Arc::clone(&observed);
+        state.set_drain_hook(move |draining| observed_hook.store(draining, Ordering::Relaxed));
+        let app = build_router(state);
+
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/drain")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("true"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(observed.load(Ordering::Relaxed), "data plane must be drained");
     }
 
     #[tokio::test]
