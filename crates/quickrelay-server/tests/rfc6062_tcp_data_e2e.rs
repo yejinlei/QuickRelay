@@ -74,6 +74,12 @@ fn attr_nonce_realm(msg: &quickrelay_protocol::message::Message) -> (String, Str
 }
 
 fn start_engine() -> (SocketAddr, quickrelay_server::turn_engine::TurnControl) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    // Each test gets a disjoint 60-port block so parallel test threads and
+    // other E2E binaries never fight over relay ports.
+    static NEXT_BLOCK: AtomicU16 = AtomicU16::new(0);
+    let block = NEXT_BLOCK.fetch_add(1, Ordering::SeqCst);
+    let base = 52100 + block * 100;
     let auth = Arc::new(StaticCredentialStore::new(AuthConfig {
         realm: "quickrelay.test".into(),
         instance_id: "rfc6062-e2e".into(),
@@ -85,8 +91,8 @@ fn start_engine() -> (SocketAddr, quickrelay_server::turn_engine::TurnControl) {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         ShardConfig {
             relay_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            relay_port_min: 52100,
-            relay_port_max: 52150,
+            relay_port_min: base,
+            relay_port_max: base + 49,
             // Loopback peers are intentionally allowed in this test.
             block_loopback_peers: false,
             ..ShardConfig::default()
@@ -179,7 +185,7 @@ fn tcp_allocate_connect_bind_and_raw_relay() {
             _ => None,
         })
         .expect("XOR-RELAYED-ADDRESS");
-    assert!((52100..=52150).contains(&relay_addr.port()));
+    assert!((52100..=52300).contains(&relay_addr.port()));
 
     // 3. Connect to echo peer -> success with server CONNECTION-ID.
     let tx = TransactionId::random();

@@ -1,4 +1,4 @@
-//! TCP/TLS front-end for TURN over TCP (RFC 6062 / RFC 4571 / RFC 8326).
+//! TCP/TLS front-end for TURN over TCP (RFC 6062 / RFC 4571 / RFC 7443 ALPN).
 //!
 //! Each accepted connection gets a reader thread and a writer thread. Frames
 //! are handed to the single `TurnEngine` thread through [`TcpBridge`]; replies
@@ -238,7 +238,7 @@ pub fn load_tls_material(
     Ok((certs, key))
 }
 
-/// Spawn the Tokio TLS acceptor for TURN over TLS (RFC 8326).
+/// Spawn the Tokio TLS acceptor for TURN over TLS (ALPN `stun.turn`).
 ///
 /// Each connection is handed to a task that performs the Rustls handshake,
 /// reads RFC 4571 frames and forwards them to the engine. Replies arrive over

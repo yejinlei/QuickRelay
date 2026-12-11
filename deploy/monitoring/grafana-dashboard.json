@@ -1,0 +1,77 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "title": "QuickRelay TURN",
+  "uid": "quickrelay-turn",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "query": "label_values(quickrelay_active_allocations, instance)",
+        "multi": true,
+        "includeAll": true
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Active allocations",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "sum(quickrelay_active_allocations{instance=~\"$instance\"})" }]
+    },
+    {
+      "type": "stat",
+      "title": "Alloc errors (5m rate)",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "sum(rate(quickrelay_allocate_errors_total{instance=~\"$instance\"}[5m]))" }]
+    },
+    {
+      "type": "stat",
+      "title": "Dropped packets (5m rate)",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "sum(rate(quickrelay_dropped_packets_total{instance=~\"$instance\"}[5m]))" }]
+    },
+    {
+      "type": "stat",
+      "title": "Relay throughput",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "expr": "sum(rate(quickrelay_relayed_bytes_c2p_total{instance=~\"$instance\"}[5m])) + sum(rate(quickrelay_relayed_bytes_p2c_total{instance=~\"$instance\"}[5m]))" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "Bps" } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Allocations over time",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "targets": [{ "expr": "quickrelay_active_allocations{instance=~\"$instance\"}", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "type": "timeseries",
+      "title": "Packets relayed / dropped (pps)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "targets": [
+        { "expr": "sum(rate(quickrelay_relayed_packets_c2p_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "c2p {{instance}}" },
+        { "expr": "sum(rate(quickrelay_relayed_packets_p2c_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "p2c {{instance}}" },
+        { "expr": "sum(rate(quickrelay_dropped_packets_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "drop {{instance}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Relay bandwidth (bytes/s)",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 13 },
+      "targets": [
+        { "expr": "sum(rate(quickrelay_relayed_bytes_c2p_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "client→peer {{instance}}" },
+        { "expr": "sum(rate(quickrelay_relayed_bytes_p2c_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "peer→client {{instance}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "Bps" } }
+    }
+  ]
+}

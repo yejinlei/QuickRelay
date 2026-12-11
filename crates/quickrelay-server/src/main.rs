@@ -611,7 +611,7 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
         // TCP listener for TURN over TCP / ICE-TCP (RFC 6062 / RFC 4571).
         // Runs on dedicated blocking threads; frames are bridged into the
         // single TurnEngine data-plane thread.
-        let tcp_listener_handle = if cfg.turn.allow_tcp_relay && !cfg.tls.enabled {
+        let tcp_listener_handle = if cfg.turn.allow_tcp_relay {
             let tcp_addr = SocketAddr::new(listen_ip, cfg.server.listening_port);
             match quickrelay_server::tcp_frontend::spawn_tcp_listener(
                 tcp_addr,
@@ -632,9 +632,9 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
         };
         let _ = tcp_listener_handle;
 
-        // TLS listener (RFC 8326): load PEM material and terminate Rustls in
-        // the control-plane Tokio runtime; decrypted frames use the same
-        // engine bridge as plaintext TCP.
+        // TLS listener: load PEM material and terminate Rustls in the
+        // control-plane Tokio runtime; decrypted frames use the same engine
+        // bridge as plaintext TCP. ALPN follows RFC 7443 (`stun.turn`).
         let tls_task = if cfg.turn.allow_tcp_relay && cfg.tls.enabled {
             let cert_path = cfg.tls.cert_path.as_deref().unwrap_or_default();
             let key_path = cfg.tls.key_path.as_deref().unwrap_or_default();

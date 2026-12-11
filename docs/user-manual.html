@@ -66,7 +66,7 @@
 
 <p>核心特性：</p>
 <ul>
-  <li><span class="tag ok">合规</span> 原生支持 STUN Binding、TURN Allocate/CreatePermission/ChannelBind、RFC 4571 TURN-over-TCP、RFC 7635 TURN-over-TLS、<strong>RFC 6062 Connect</strong>（专用 TCP peer 连接）</li>
+  <li><span class="tag ok">合规</span> 原生支持 STUN Binding、TURN UDP/TCP Allocate/CreatePermission/ChannelBind、RFC 4571 TURN-over-TCP、TURN-over-TLS（Rustls + RFC 7443 <code>stun.turn</code> ALPN）、<strong>RFC 6062 完整 TCP 中继</strong>（Connect / ConnectionAttempt / ConnectionBind + raw 数据连接）</li>
   <li><span class="tag ok">高性能</span> Rust + mio + Tokio；Unix 多 worker 通过 SO_REUSEPORT 内核哈希分流，Windows 单 worker</li>
   <li><span class="tag ok">零拷贝 relay</span> 预分配 relay UDP socket 池 + ChannelData 4 字节快速路径 + 每 Allocation TokenBucket 带宽限流</li>
   <li><span class="tag ok">集群就绪</span> Share-Nothing 多实例，端口段互斥 + 300 Try Alternate 负载重定向 + 优雅排空</li>
@@ -86,9 +86,9 @@
   <tr><td>TURN Allocate / Send Indication / Data Indication</td><td>8656 §2-3</td><td><span class="tag ok">实现</span></td><td>同 STUN</td></tr>
   <tr><td>TURN ChannelBind / ChannelData (4B 快速路径)</td><td>8656 §4</td><td><span class="tag ok">实现</span></td><td>同 STUN</td></tr>
   <tr><td>TURN-over-TCP (长度前缀)</td><td>4571 / 6062 §11.15</td><td><span class="tag ok">实现</span></td><td>同 listening-port</td></tr>
-  <tr><td>TURN-over-TLS (ALPN stun.turn)</td><td>7635 / 8326</td><td><span class="tag ok">实现</span></td><td>tls.tls_listening_port (默认 5349)</td></tr>
-  <tr><td>RFC 6062 Connect (专用 peer TCP)</td><td>6062 §4</td><td><span class="tag ok">实现</span></td><td>同 STUN/TCP</td></tr>
-  <tr><td>RFC 6062 ConnectionAttempt / ConnectionBind</td><td>6062 §5-6</td><td><span class="tag warn">协议层就绪，handler 待补</span></td><td>—</td></tr>
+  <tr><td>TURN-over-TLS (ALPN stun.turn)</td><td>7443 / TLS 1.2+</td><td><span class="tag ok">实现</span></td><td>tls.tls_listening_port (默认 5349)；与明文 TCP 3478 并存</td></tr>
+  <tr><td>RFC 6062 TCP Allocate / Connect</td><td>6062 §4-5</td><td><span class="tag ok">实现</span></td><td>REQUESTED-TRANSPORT=6，独立数据连接</td></tr>
+  <tr><td>RFC 6062 ConnectionAttempt / ConnectionBind</td><td>6062 §5.3-5.4</td><td><span class="tag ok">实现</span></td><td>入向连接指示 + CONNECTION-ID 绑定 + raw 双向转发；447/448 错误</td></tr>
   <tr><td>TURN ICMP / Data Indication fragment</td><td>8656 §6</td><td><span class="tag info">不支持</span></td><td>—</td></tr>
   <tr><td>TURN Relay 作为 TURN client 回环</td><td>—</td><td><span class="tag info">不支持</span></td><td>—</td></tr>
 </tbody>
@@ -185,7 +185,8 @@ journalctl -u quickrelay -f</code></pre>
 <table>
 <thead><tr><th>字段</th><th>默认值</th><th>类型</th><th>coturn 对照</th><th>说明</th></tr></thead>
 <tbody>
-  <tr><td><code>relay_ip</code></td><td><code>"127.0.0.1"</code></td><td>IpAddr</td><td><code>relay-ip</code></td><td>对客户端通告的 relay IP（填公网 IP）</td></tr>
+  <tr><td><code>relay_ip</code></td><td><code>"127.0.0.1"</code></td><td>IpAddr</td><td><code>relay-ip</code></td><td>relay socket 的<strong>本地绑定地址</strong>；裸金属/公网网卡直接填公网 IP，云 EIP/NAT 机器填内网网卡 IP</td></tr>
+  <tr><td><code>relay_advertise_ip</code></td><td><code>未设置</code></td><td>IpAddr?</td><td><code>external-ip</code></td><td>写入 <code>XOR-RELAYED-ADDRESS</code> 的<strong>对外公网 IP</strong>；仅当网卡 IP 与公网 IP 不同（阿里云 EIP、AWS EIP、NAT 网关）时设置</td></tr>
   <tr><td><code>min_port</code></td><td><code>49152</code></td><td>u16</td><td><code>min-port</code></td><td>Relay UDP 端口池下限</td></tr>
   <tr><td><code>max_port</code></td><td><code>65535</code></td><td>u16</td><td><code>max-port</code></td><td>Relay UDP 端口池上限；必须 ≥ min_port</td></tr>
   <tr><td><code>peer_relay_ranges</code></td><td><code>[]</code></td><td>Vec&lt;(u16,u16)&gt;</td><td>—</td><td>其他实例的 relay 端口段列表，启动时检查重叠；重叠直接报错</td></tr>
@@ -467,8 +468,10 @@ print('✅ STUN Binding OK')
 # Release 模式 benchmark + ffmpeg H.264 RTP 中继实测
 cargo test --release -p quickrelay-server --test perf_and_ffmpeg -- --nocapture
 
-# RFC 6062 Connect 专用端到端（TCP 客户端 → Connect 请求 → peer TCP 回环）
-cargo test -p quickrelay-server --test rfc6062_connect_e2e -- --nocapture</code></pre>
+# RFC 6062 Connect 协议分发测试
+cargo test -p quickrelay-server --test rfc6062_connect_e2e -- --nocapture
+# RFC 6062 完整链路：TCP Allocate → Connect → ConnectionBind → raw 双向回显 + 447
+cargo test -p quickrelay-server --test rfc6062_tcp_data_e2e -- --nocapture</code></pre>
 </div>
 
 </div>
@@ -506,7 +509,7 @@ cargo test -p quickrelay-server --test rfc6062_connect_e2e -- --nocapture</code>
 <h2>八、常见问题</h2>
 
 <h4>Q：客户端拿到的 XOR-RELAYED-ADDRESS 是 127.0.0.1，WebRTC 对端无法中继。</h4>
-<p>A：生产环境必须把 <code>turn.relay_ip</code> 改成对外可达的公网 IP 或域名。默认 <code>127.0.0.1</code> 仅用于本机冒烟。</p>
+<p>A：分两种情况。① 网卡直接持有公网 IP：<code>turn.relay_ip</code> 填该公网 IP，无需设置 <code>relay_advertise_ip</code>。② 云服务器使用 EIP/NAT（网卡只有内网 IP，如阿里云 <code>192.168.x.x</code> + EIP）：<code>relay_ip</code> 填内网网卡 IP（否则 bind 失败，Allocate 返回 508），<code>relay_advertise_ip</code> 填 EIP（客户端据此连接 relay 端口）。同时确保安全组放行 UDP/TCP 3478 与 relay 端口段。默认 <code>127.0.0.1</code> 仅用于本机冒烟。</p>
 
 <h4>Q：relay 端口段（min_port / max_port）需要防火墙放行吗？</h4>
 <p>A：需要。这是 TURN relay UDP 端口池，WebRTC 实际音视频走这些端口，不走 listening-port。建议 <code>iptables -A INPUT -p udp --dport 49152:57000 -j ACCEPT</code>。</p>
@@ -520,8 +523,8 @@ cargo test -p quickrelay-server --test rfc6062_connect_e2e -- --nocapture</code>
 <h4>Q：OpenSSL / libevent 依赖呢？</h4>
 <p>A：没有。QuickRelay 用 rustls + mio + Tokio，release binary 静态链接，部署只需拷贝一个文件。</p>
 
-<h4>Q：RFC 6062 Connect 和 ChannelData 快速路径有什么区别？</h4>
-<p>A：两者是平行设计：ChannelData 是 UDP 上 4 字节前缀的复用通道，Connect 让客户端显式要求 server 去拨一个 TCP 连接。QuickRelay 实现 Connect 后，Send Indication / ChannelData handler 会<strong>自动分流</strong>——如果 peer 已通过 Connect 建立了 TCP 连接，包走 TCP；否则走 relay UDP。</p>
+<h4>Q：RFC 6062 的 TCP 数据连接和 ChannelData 有什么区别？</h4>
+<p>A：ChannelData 用于 UDP/TCP 控制连接上的多 peer 复用，带 4 字节通道头；RFC 6062 用于 TCP Allocate：客户端先在<strong>控制连接</strong>发 Connect，收到含 CONNECTION-ID 的成功响应后，另开一条 TCP 连接发 ConnectionBind，成功后该数据连接上就是<strong>无帧、无 STUN 的原始字节流</strong>，与 peer TCP 一一对应。入向 peer 连接则先在控制连接收到 ConnectionAttempt 指示，再走同样的 ConnectionBind 流程。连接失败返回 447，重复连接返回 448。</p>
 
 </main>
 </body>
