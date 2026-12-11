@@ -117,6 +117,10 @@ pub struct Allocation {
     pub channels_by_peer: HashMap<SocketAddr, u16>,
     /// Per-allocation bandwidth limiter (retained at creation rate per architecture.md §9.4).
     pub rate_limiter: TokenBucket,
+    /// RFC 6062 Connect mode: peer SocketAddr -> connection-id. A peer TCP
+    /// connection managed outside this shard (in the engine) is implied for
+    /// every entry here. The shard does not hold the TCP socket itself.
+    pub tcp_peers: HashMap<SocketAddr, Vec<u8>>,
 }
 
 /// Min-heap entry for non-O(N) allocation expiry.
@@ -254,6 +258,7 @@ impl AllocShard {
             channels_by_num: HashMap::new(),
             channels_by_peer: HashMap::new(),
             rate_limiter: TokenBucket::new(self.config.max_bps_per_alloc, now_secs),
+            tcp_peers: HashMap::new(),
         };
 
         self.by_id.insert(id, alloc);
@@ -444,6 +449,81 @@ impl AllocShard {
             return Err(TurnError::RateLimited);
         }
         Ok(alloc.relay_addr)
+    }
+
+    /// RFC 6062 §4: 记录一个通过 Connect 建立的 peer TCP 连接。
+    /// 不持有 socket；只记录元数据。
+    pub fn connect_peer(
+        &mut self,
+        five_tuple: FiveTuple,
+        username: &str,
+        peer_addr: SocketAddr,
+        conn_id: Vec<u8>,
+        now_secs: u64,
+    ) -> Result<SocketAddr, TurnError> {
+        if is_peer_ip_denied(
+            peer_addr.ip(),
+            self.config.block_metadata_peers,
+            self.config.block_loopback_peers,
+        ) {
+            return Err(TurnError::Forbidden("peer IP blocked by SSRF policy"));
+        }
+        let id = *self
+            .by_tuple
+            .get(&five_tuple)
+            .ok_or(TurnError::AllocationMismatch("no allocation"))?;
+        let alloc = self
+            .by_id
+            .get_mut(&id)
+            .ok_or(TurnError::AllocationMismatch("allocation missing"))?;
+        if alloc.username != username {
+            return Err(TurnError::WrongCredentials);
+        }
+        if alloc.expires_at <= now_secs {
+            return Err(TurnError::AllocationMismatch("allocation expired"));
+        }
+        if alloc.tcp_peers.contains_key(&peer_addr) {
+            return Err(TurnError::BadRequest("peer already connected via TCP"));
+        }
+        // 自动建 permission（Connect 隐含 CreatePermission 语义）。
+        let perm_exp = now_secs.saturating_add(PERMISSION_LIFETIME_SECS);
+        alloc.permissions.insert(peer_addr.ip(), perm_exp);
+        alloc.tcp_peers.insert(peer_addr, conn_id);
+        Ok(alloc.relay_addr)
+    }
+
+    /// 连接失败或 peer 主动断开时，从 allocation 移除 TCP peer 记录。
+    pub fn remove_tcp_peer(
+        &mut self,
+        relay_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    ) -> Option<Vec<u8>> {
+        let id = *self.by_relay.get(&relay_addr)?;
+        let alloc = self.by_id.get_mut(&id)?;
+        alloc.tcp_peers.remove(&peer_addr)
+    }
+
+    /// 查询 relay 对应的 allocation 是否对 peer 有活跃的 TCP 连接。
+    pub fn has_tcp_peer(&self, relay_addr: SocketAddr, peer_addr: SocketAddr) -> bool {
+        let Some(&id) = self.by_relay.get(&relay_addr) else {
+            return false;
+        };
+        self.by_id
+            .get(&id)
+            .map(|a| a.tcp_peers.contains_key(&peer_addr))
+            .unwrap_or(false)
+    }
+
+    /// 按 CONNECTION-ID 查找 TCP peer（用于 ConnectionAttempt Indication 等）。
+    pub fn find_allocation_by_conn_id(&self, conn_id: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
+        for alloc in self.by_id.values() {
+            for (&peer, id) in &alloc.tcp_peers {
+                if id.as_slice() == conn_id {
+                    return Some((alloc.relay_addr, peer));
+                }
+            }
+        }
+        None
     }
 
     /// Authorize a `ChannelData` message (client -> peer). Returns `(relay_addr, peer_addr)`.

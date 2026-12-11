@@ -27,6 +27,8 @@ use quickrelay_protocol::message::{build_response, parse};
 use quickrelay_protocol::message_type::{Class, Method};
 use quickrelay_protocol::TransactionId;
 
+use crate::peer_tcp::{self, PeerTcpEvent};
+
 #[inline]
 fn to_mapped(addr: SocketAddr) -> MappedAddress {
     match addr.ip() {
@@ -168,6 +170,12 @@ pub struct TurnEngine {
     tcp_rx: Option<mpsc::Receiver<TcpEvent>>,
     /// Client 5-tuple -> writer channel for TCP/TLS connections.
     tcp_sinks: HashMap<FiveTuple, mpsc::Sender<Vec<u8>>>,
+    /// Peer TCP (RFC 6062 §4) 事件通道。
+    peer_rx: Option<mpsc::Receiver<PeerTcpEvent>>,
+    /// 同一通道的发送端（spawn_connect 用）。
+    peer_sender: Option<mpsc::Sender<PeerTcpEvent>>,
+    /// peer SocketAddr -> writer channel（engine 写 peer TCP）。
+    peer_writers: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
 }
 
 impl TurnEngine {
@@ -278,10 +286,28 @@ impl TurnEngine {
                 counters,
                 tcp_rx,
                 tcp_sinks: HashMap::new(),
+                peer_rx: None,
+                peer_sender: None,
+                peer_writers: HashMap::new(),
             },
             control,
             None,
         ))
+    }
+
+    /// 像 [`bind_with_tcp`] 一样同时打开 RFC 6062 peer TCP 事件通道。
+    pub fn bind_with_peer_tcp(
+        listen_addr: SocketAddr,
+        shard_config: ShardConfig,
+        auth: Arc<dyn CredentialProvider>,
+    ) -> io::Result<(Self, TurnControl, TcpBridge)> {
+        let (tcp_tx, tcp_rx) = mpsc::channel();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        let (mut engine, control, _) =
+            Self::bind_inner(listen_addr, shard_config, auth, Some(tcp_rx))?;
+        engine.peer_rx = Some(peer_rx);
+        engine.peer_sender = Some(peer_tx);
+        Ok((engine, control, TcpBridge { tx: tcp_tx }))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -309,6 +335,7 @@ impl TurnEngine {
 
             let now = unix_now_secs();
             self.drain_tcp_events(now);
+            self.drain_peer_events(now);
             for event in events.iter() {
                 if event.token() == LISTENER_TOKEN {
                     loop {
@@ -404,6 +431,96 @@ impl TurnEngine {
         self.tcp_rx = Some(rx);
     }
 
+    /// 排空 RFC 6062 peer TCP 事件通道。
+    fn drain_peer_events(&mut self, now: u64) {
+        let Some(rx) = self.peer_rx.take() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(PeerTcpEvent::Connected {
+                    relay_addr,
+                    peer_addr,
+                    conn_id: _,
+                    writer,
+                }) => {
+                    self.peer_writers.insert(peer_addr, writer);
+                    let _ = relay_addr; // 仅用作关联，peer_addr 是 writer key
+                }
+                Ok(PeerTcpEvent::Frame {
+                    relay_addr,
+                    peer_addr,
+                    payload,
+                }) => {
+                    self.forward_peer_tcp_to_client(relay_addr, peer_addr, &payload, now);
+                }
+                Ok(PeerTcpEvent::Closed {
+                    relay_addr,
+                    peer_addr,
+                }) => {
+                    self.peer_writers.remove(&peer_addr);
+                    let _ = self.shard.remove_tcp_peer(relay_addr, peer_addr);
+                }
+                Ok(PeerTcpEvent::ConnectFailed {
+                    relay_addr: _,
+                    peer_addr: _,
+                    reason: _,
+                }) => {
+                    // shard.connect_peer 在调用时已记录；由 ConnectionAttempt
+                    // Indication 异步告知客户端。这里不需要做额外清理。
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.peer_rx = Some(rx);
+    }
+
+    /// peer TCP → client 的转发（ChannelData 或 Data Indication）。
+    fn forward_peer_tcp_to_client(
+        &mut self,
+        relay_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        payload: &[u8],
+        now: u64,
+    ) {
+        let Ok((five_tuple, bound_ch)) = self
+            .shard
+            .authorize_peer_to_client(relay_addr, peer_addr, payload.len(), now)
+        else {
+            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if let Some(ch) = bound_ch {
+            // ChannelData fast path。peer TCP 是裸数据（不是 UDP 上的 ChannelData），
+            // 需要用 encode_channel_data 包装。TCP 帧不需要 4 字节填充（peer→client
+            // 的回包在 client 侧走 ChannelData 正常解包）。
+            let mut send_buf = [0u8; 65_536];
+            if let Some(written) = encode_channel_data(ch, payload, false, &mut send_buf) {
+                if self.send_to_client(five_tuple, &send_buf[..written]).is_ok() {
+                    self.counters.relayed_packets_p2c.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .relayed_bytes_p2c
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let txid = TransactionId::random();
+            let attrs = [
+                Attribute::XorPeerAddress(to_mapped(peer_addr)),
+                Attribute::Data(payload.to_vec()),
+            ];
+            if let Ok(wire) = build_response(0x0017, &txid, &attrs, None, false) {
+                if self.send_to_client(five_tuple, &wire).is_ok() {
+                    self.counters.relayed_packets_p2c.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .relayed_bytes_p2c
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Send a STUN/TURN/ChannelData payload back to the client. UDP uses the
     /// listener socket; TCP/TLS is handed to that connection's writer thread.
     fn send_to_client(&self, tuple: FiveTuple, payload: &[u8]) -> io::Result<()> {
@@ -441,18 +558,22 @@ impl TurnEngine {
                     .authorize_channel_to_peer(five_tuple, ch, payload.len(), now)
                 {
                     Ok((relay_addr, peer_addr)) => {
-                        if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
+                        // RFC 6062 §4: peer TCP writer 存在 → 写 TCP，否则 relay UDP。
+                        let sent = if let Some(writer) = self.peer_writers.get(&peer_addr) {
+                            writer.send(payload.to_vec()).map(|_| true).unwrap_or(false)
+                        } else if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
                             if let Some((_, sock)) = self.relays_by_token.get(&tok) {
-                                if sock.send_to(payload, peer_addr).is_ok() {
-                                    self.counters
-                                        .relayed_packets_c2p
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    self.counters
-                                        .relayed_bytes_c2p
-                                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                                    return;
-                                }
+                                sock.send_to(payload, peer_addr).map(|_| true).unwrap_or(false)
+                            } else {
+                                false
                             }
+                        } else {
+                            false
+                        };
+                        if sent {
+                            self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
+                            self.counters.relayed_bytes_c2p.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                            return;
                         }
                     }
                     Err(_) => {
@@ -492,18 +613,25 @@ impl TurnEngine {
                         .shard
                         .authorize_client_to_peer(five_tuple, peer, body.len(), now)
                     {
-                        Ok(relay_addr) => {
-                            if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
-                                if let Some((_, sock)) = self.relays_by_token.get(&tok) {
-                                    if sock.send_to(body, peer).is_ok() {
-                                        self.counters
-                                            .relayed_packets_c2p
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        self.counters
-                                            .relayed_bytes_c2p
-                                            .fetch_add(body.len() as u64, Ordering::Relaxed);
+                        Ok(_relay_addr) => {
+                            // RFC 6062 §4: peer TCP 连接存在 → 写 TCP，否则走 UDP relay。
+                            let sent = if let Some(writer) = self.peer_writers.get(&peer) {
+                                writer.send(body.to_vec()).map(|_| true).unwrap_or(false)
+                            } else {
+                                let relay_addr = _relay_addr;
+                                if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
+                                    if let Some((_, sock)) = self.relays_by_token.get(&tok) {
+                                        sock.send_to(body, peer).map(|_| true).unwrap_or(false)
+                                    } else {
+                                        false
                                     }
+                                } else {
+                                    false
                                 }
+                            };
+                            if sent {
+                                self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
+                                self.counters.relayed_bytes_c2p.fetch_add(body.len() as u64, Ordering::Relaxed);
                             }
                         }
                         Err(_) => {
@@ -696,7 +824,67 @@ impl TurnEngine {
                     ),
                 }
             }
-            _ => {}
+            // RFC 6062 §4 Connect handler。乐观回复 Success，后台异步 connect peer。
+            (Method::Connect, Class::Request) => {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x011A, &txid, five_tuple, now) else {
+                    return;
+                };
+                let mut peer_addr = None;
+                let mut conn_id: Option<Vec<u8>> = None;
+                for attr in &msg.attributes {
+                    match attr {
+                        Attribute::XorPeerAddress(addr) => peer_addr = Some(from_mapped(addr)),
+                        Attribute::ConnectionId(id) => conn_id = Some(id.clone()),
+                        _ => {}
+                    }
+                }
+                match (peer_addr, conn_id) {
+                    (Some(peer), Some(id)) => {
+                        match self.shard.connect_peer(
+                            five_tuple, &ctx.username, peer, id.clone(), now,
+                        ) {
+                            Ok(relay_addr) => {
+                                // 启动后台 peer TCP connector。
+                                if let Some(sender) = self.peer_sender.clone() {
+                                    let _ = peer_tcp::spawn_connect(
+                                        sender,
+                                        relay_addr,
+                                        peer,
+                                        id,
+                                    );
+                                }
+                                // 乐观回复 Connect Success。
+                                if let Ok(wire) = build_response(
+                                    0x010A,
+                                    &txid,
+                                    &[],
+                                    Some((&ctx.response_key, ctx.algorithm)),
+                                    false,
+                                ) {
+                                    let _ = self.send_to_client(five_tuple, &wire);
+                                }
+                            }
+                            Err(e) => self.send_turn_error(
+                                0x011A,
+                                &txid,
+                                five_tuple,
+                                &e,
+                                Some((&ctx.response_key, ctx.algorithm)),
+                            ),
+                        }
+                    }
+                    _ => self.send_turn_error(
+                        0x011A,
+                        &txid,
+                        five_tuple,
+                        &TurnError::BadRequest("missing XOR-PEER-ADDRESS or CONNECTION-ID"),
+                        Some((&ctx.response_key, ctx.algorithm)),
+                    ),
+                }
+            }
+            _ => {
+                // 未识别的 STUN/TURN method 静默丢弃，保持不破坏现有行为。
+            }
         }
     }
 

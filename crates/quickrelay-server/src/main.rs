@@ -363,7 +363,7 @@ fn bind_turn_worker(
     #[cfg(not(unix))]
     let _ = (primary, multi);
 
-    TurnEngine::bind_with_tcp(listen_addr, shard_cfg, auth)
+    TurnEngine::bind_with_peer_tcp(listen_addr, shard_cfg, auth)
 }
 
 /// Applies drain/stop/max-bps to every worker and aggregates counters.
