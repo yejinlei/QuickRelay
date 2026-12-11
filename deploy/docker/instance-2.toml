@@ -1,0 +1,33 @@
+# Instance 2: relay ports 53001-57000; metrics :9092; REST :8082.
+# It listens on 3479 so both can share one host without SO_REUSEPORT conflicts
+# in this example. Put each instance on a separate host/IP for true horizontal
+# scaling and use a UDP/TCP load balancer in front of 3478.
+[server]
+instance_id = "quickrelay-2"
+listening_ip = ["0.0.0.0"]
+listening_port = 3479
+num_workers = 2
+log_level = "info"
+
+[turn]
+relay_ip = "127.0.0.1"            # replace with this host's public IP
+min_port = 53001
+max_port = 57000
+peer_relay_ranges = [[49152, 53000]]
+max_allocations = 5000
+max_allocations_per_user = 64
+alternate_server = "127.0.0.1:3478"
+
+[auth]
+realm = "quickrelay"
+auth_namespace = "quickrelay-2"
+# static_auth_secret = "same-secret-across-instances"
+
+[rest]
+enabled = true
+bind_addr = "0.0.0.0:8082"
+bearer_token = "change-me-rest-token-2"
+
+[metrics]
+enabled = true
+bind_addr = "0.0.0.0:9092"

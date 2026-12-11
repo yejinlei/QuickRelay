@@ -1,0 +1,30 @@
+# Instance 1: relay ports 49152-53000; metrics :9091; REST :8081.
+[server]
+instance_id = "quickrelay-1"
+listening_ip = ["0.0.0.0"]
+listening_port = 3478
+num_workers = 2
+log_level = "info"
+
+[turn]
+relay_ip = "127.0.0.1"            # replace with this host's public IP
+min_port = 49152
+max_port = 53000
+peer_relay_ranges = [[53001, 57000]]
+max_allocations = 5000
+max_allocations_per_user = 64
+alternate_server = "127.0.0.1:3479"
+
+[auth]
+realm = "quickrelay"
+auth_namespace = "quickrelay-1"
+# static_auth_secret = "same-secret-across-instances"
+
+[rest]
+enabled = true
+bind_addr = "0.0.0.0:8081"
+bearer_token = "change-me-rest-token-1"
+
+[metrics]
+enabled = true
+bind_addr = "0.0.0.0:9091"

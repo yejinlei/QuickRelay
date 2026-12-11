@@ -1,0 +1,40 @@
+services:
+  quickrelay:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: quickrelay:latest
+    container_name: quickrelay
+    restart: unless-stopped
+    network_mode: host
+    # host networking is recommended for TURN: relay ports must be reachable
+    # and the advertised relay_ip must be a host/public address.
+    command: ["--config", "/etc/quickrelay/config.toml"]
+    volumes:
+      - ./config.toml:/etc/quickrelay/config.toml:ro
+      # - ./certs:/etc/quickrelay/certs:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9090/readyz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # Alternative bridge-network example (uncomment if host networking is not
+  # available). Publish the full relay range; Docker userland proxy overhead
+  # makes this unsuitable for high-throughput media.
+  # quickrelay-bridge:
+  #   image: quickrelay:latest
+  #   ports:
+  #     - "3478:3478/udp"
+  #     - "3478:3478/tcp"
+  #     - "49152-57000:49152-57000/udp"
+  #     - "49152-57000:49152-57000/tcp"
+  #     - "9090:9090/tcp"
+  #     - "8081:8081/tcp"

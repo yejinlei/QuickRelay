@@ -1,0 +1,45 @@
+# Docker-ready QuickRelay configuration.
+# Override relay_ip and auth secrets for your deployment.
+[server]
+instance_id = "quickrelay-docker"
+listening_ip = ["0.0.0.0"]
+listening_port = 3478
+num_workers = 0
+udp_rbuf_size = 4194304
+log_level = "info"
+
+[turn]
+# MUST be the public IP clients reach (or the host's advertised address).
+relay_ip = "127.0.0.1"
+min_port = 49152
+max_port = 57000
+peer_relay_ranges = []
+max_allocations = 5000
+max_allocations_per_user = 64
+max_bps = 0
+allow_udp_relay = true
+allow_tcp_relay = true
+
+[tls]
+enabled = false
+tls_listening_port = 5349
+tls_min_version = "1.3"
+
+[auth]
+realm = "quickrelay"
+auth_namespace = "default"
+# Set a strong secret in production (ephemeral TURN credentials).
+# static_auth_secret = "change-me"
+# users = ["alice:change-me"]
+nonce_ttl_secs = 600
+
+[rest]
+enabled = true
+bind_addr = "0.0.0.0:8081"
+bearer_token = "change-me-rest-token"
+# hmac_secret = "change-me"
+hmac_max_skew_secs = 30
+
+[metrics]
+enabled = true
+bind_addr = "0.0.0.0:9090"

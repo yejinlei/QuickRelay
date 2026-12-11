@@ -1,42 +1,38 @@
-# QuickRelay Multi-Instance Horizontal Scaling Example (architecture.md §7.4)
-# Share-Nothing: disjoint relay-range per instance + unique instance_id + 300 Try Alternate cross-redirect.
-version: "3.8"
+# QuickRelay multi-instance example (Share-Nothing, architecture.md §7.4)
+#
+# Every instance needs:
+#   * a unique instance_id (metrics + nonce namespace)
+#   * a DISJOINT relay port range (startup rejects overlaps on one host)
+#   * its own host IP / advertised relay_ip
+#   * an alternate_server pointing at a peer instance for 300 Try Alternate
+#
+# Host networking is used because TURN relay ports must be directly reachable.
 
 services:
   quickrelay-1:
     build:
       context: .
       dockerfile: Dockerfile
+    image: quickrelay:latest
     container_name: quickrelay-1
     restart: unless-stopped
-    command:
-      - --listening-ip
-      - 0.0.0.0
-      - --listening-port
-      - "3478"
-      - --workers
-      - "2"
-    ports:
-      - "3478:3478/udp"
-      - "3478:3478/tcp"
-      - "49152-55000:49152-55000/udp"
-      - "9091:9090"
+    network_mode: host
+    command: ["--config", "/etc/quickrelay/instance-1.toml"]
+    volumes:
+      - ./deploy/docker/instance-1.toml:/etc/quickrelay/instance-1.toml:ro
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
 
   quickrelay-2:
     build:
       context: .
       dockerfile: Dockerfile
+    image: quickrelay:latest
     container_name: quickrelay-2
     restart: unless-stopped
-    command:
-      - --listening-ip
-      - 0.0.0.0
-      - --listening-port
-      - "3479"
-      - --workers
-      - "2"
-    ports:
-      - "3479:3479/udp"
-      - "3479:3479/tcp"
-      - "55001-61000:55001-61000/udp"
-      - "9092:9090"
+    network_mode: host
+    command: ["--config", "/etc/quickrelay/instance-2.toml"]
+    volumes:
+      - ./deploy/docker/instance-2.toml:/etc/quickrelay/instance-2.toml:ro
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
