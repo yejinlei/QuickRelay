@@ -7,6 +7,10 @@ Cargo.lock
 .vscode
 *.swp
 
+# Trae 运行时产物
+.trae-aicc/
+.trae-html-share-packages/
+
 # OS
 .DS_Store
 Thumbs.db
