@@ -10,7 +10,8 @@ udp_rbuf_size = 4194304            # per-worker SO_RCVBUF (4 MiB)
 log_level = "info"
 
 [turn]
-relay_ip = "127.0.0.1"             # coturn: relay-ip
+relay_ip = "127.0.0.1"             # local bind address (coturn: relay-ip)
+# relay_advertise_ip = "203.0.113.10"  # public IP in XOR-RELAYED-ADDRESS behind 1:1 NAT/EIP
 min_port = 49152                   # coturn: min-port (disjoint per instance)
 max_port = 57000                   # coturn: max-port (disjoint per instance)
 peer_relay_ranges = []             # optional: [[57001, 65000]] for startup overlap check

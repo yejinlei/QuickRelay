@@ -871,7 +871,7 @@ impl TurnEngine {
                             return;
                         }
                         let attrs = [
-                            Attribute::XorRelayedAddress(to_mapped(res.relay_addr)),
+                            Attribute::XorRelayedAddress(to_mapped(res.advertised_addr)),
                             Attribute::XorMappedAddress(to_mapped(client_addr)),
                             Attribute::Lifetime(res.lifetime_secs),
                         ];

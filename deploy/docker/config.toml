@@ -9,8 +9,10 @@ udp_rbuf_size = 4194304
 log_level = "info"
 
 [turn]
-# MUST be the public IP clients reach (or the host's advertised address).
+# Local bind address. With host networking behind cloud EIP/NAT, set this to
+# the private NIC IP and set relay_advertise_ip to the public EIP.
 relay_ip = "127.0.0.1"
+# relay_advertise_ip = "203.0.113.10"
 min_port = 49152
 max_port = 57000
 peer_relay_ranges = []

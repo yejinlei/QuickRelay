@@ -483,6 +483,7 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
 
     let make_shard_cfg = |(pmin, pmax): (u16, u16)| ShardConfig {
         relay_ip: cfg.turn.relay_ip,
+        relay_advertise_ip: cfg.turn.relay_advertise_ip,
         relay_port_min: pmin,
         relay_port_max: pmax,
         max_allocations: max_alloc_per_worker,

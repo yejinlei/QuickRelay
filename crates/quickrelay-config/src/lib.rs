@@ -80,9 +80,13 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnConfig {
-    /// Relay IP address advertised in XOR-RELAYED-ADDRESS (coturn: `relay-ip`).
+    /// Relay IP address bound locally (coturn: `relay-ip`).
     #[serde(default = "default_relay_ip")]
     pub relay_ip: IpAddr,
+    /// Public IP advertised in XOR-RELAYED-ADDRESS behind 1:1 NAT/EIP.
+    /// When unset, `relay_ip` is advertised.
+    #[serde(default)]
+    pub relay_advertise_ip: Option<IpAddr>,
     /// Minimum relay UDP port (coturn: `min-port`).
     #[serde(default = "default_min_port")]
     pub min_port: u16,
@@ -116,6 +120,7 @@ impl Default for TurnConfig {
     fn default() -> Self {
         Self {
             relay_ip: default_relay_ip(),
+            relay_advertise_ip: None,
             min_port: default_min_port(),
             max_port: default_max_port(),
             peer_relay_ranges: Vec::new(),

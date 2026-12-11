@@ -43,7 +43,11 @@ pub struct FiveTuple {
 /// Configuration for one [`AllocShard`].
 #[derive(Debug, Clone)]
 pub struct ShardConfig {
+    /// Local IP the relay sockets bind to.
     pub relay_ip: IpAddr,
+    /// Public IP advertised in XOR-RELAYED-ADDRESS when behind 1:1 NAT/EIP.
+    /// `None` means advertise `relay_ip` (usual bare-metal deployment).
+    pub relay_advertise_ip: Option<IpAddr>,
     /// Optional IPv6 relay address for RFC 6156 dual-stack allocations.
     pub relay_ipv6: Option<std::net::Ipv6Addr>,
     pub relay_port_min: u16,
@@ -64,6 +68,7 @@ impl Default for ShardConfig {
     fn default() -> Self {
         Self {
             relay_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            relay_advertise_ip: None,
             relay_ipv6: None,
             relay_port_min: 49152,
             relay_port_max: 65535,
@@ -154,7 +159,10 @@ struct ExpiryEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AllocateResult {
     pub alloc_id: u64,
+    /// Local relay socket address (used for bind/poll/routing).
     pub relay_addr: SocketAddr,
+    /// Address advertised to clients in XOR-RELAYED-ADDRESS (public EIP).
+    pub advertised_addr: SocketAddr,
     pub lifetime_secs: u32,
 }
 
@@ -273,6 +281,10 @@ impl AllocShard {
             .clamp(1, MAX_LIFETIME_SECS);
         let expires_at = now_secs.saturating_add(lifetime as u64);
         let relay_addr = SocketAddr::new(self.config.relay_ip, port);
+        let advertised_addr = SocketAddr::new(
+            self.config.relay_advertise_ip.unwrap_or(self.config.relay_ip),
+            port,
+        );
         let id = self.next_id;
         self.next_id += 1;
 
@@ -303,6 +315,7 @@ impl AllocShard {
         Ok(AllocateResult {
             alloc_id: id,
             relay_addr,
+            advertised_addr,
             lifetime_secs: lifetime,
         })
     }
