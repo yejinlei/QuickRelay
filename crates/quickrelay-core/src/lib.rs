@@ -17,7 +17,7 @@ pub use error::TurnError;
 pub use port_pool::PortPool;
 pub use rate_limit::TokenBucket;
 pub use shard::{
-    AllocShard, AllocateResult, Allocation, ClientTransport, FiveTuple, ShardConfig,
+    AllocShard, AllocateResult, Allocation, ClientTransport, FiveTuple, ShardConfig, TcpPeer,
     CHANNEL_LIFETIME_SECS, DEFAULT_LIFETIME_SECS, MAX_LIFETIME_SECS, PERMISSION_LIFETIME_SECS,
-    TRANSPORT_UDP,
+    TCP_CONNECT_PENDING_SECS, TRANSPORT_TCP, TRANSPORT_UDP,
 };

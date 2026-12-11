@@ -18,7 +18,7 @@ use mio::{Events, Interest, Poll, Token};
 use quickrelay_auth::{AuthError, CredentialProvider};
 use quickrelay_core::{
     decode_channel_data, encode_channel_data, is_channel_data, AllocShard, ClientTransport,
-    FiveTuple, ShardConfig, TurnError, TRANSPORT_UDP,
+    FiveTuple, ShardConfig, TurnError, TRANSPORT_TCP, TRANSPORT_UDP,
 };
 use quickrelay_protocol::address::MappedAddress;
 use quickrelay_protocol::attribute::{Attribute, ErrorCode};
@@ -27,7 +27,8 @@ use quickrelay_protocol::message::{build_response, parse};
 use quickrelay_protocol::message_type::{Class, Method};
 use quickrelay_protocol::TransactionId;
 
-use crate::peer_tcp::{self, PeerTcpEvent};
+use crate::peer_tcp::{self, PeerTcpCommand, PeerTcpEvent};
+use crate::tcp_frontend::ClientWriterCmd;
 
 #[inline]
 fn to_mapped(addr: SocketAddr) -> MappedAddress {
@@ -67,16 +68,26 @@ fn bind_udp_reuse_port(addr: SocketAddr) -> io::Result<UdpSocket> {
 /// data-plane thread that owns `AllocShard`.
 #[derive(Debug)]
 pub enum TcpEvent {
-    /// A connection was accepted. `sink` receives complete STUN/TURN payloads;
-    /// the writer thread adds the RFC 4571 length prefix.
+    /// A connection was accepted. `sink` receives writer commands; the
+    /// writer thread handles RFC 4571 framing vs raw data.
     Connected {
         client_addr: SocketAddr,
         server_addr: SocketAddr,
         transport: ClientTransport,
-        sink: mpsc::Sender<Vec<u8>>,
+        sink: mpsc::Sender<ClientWriterCmd>,
+        mode: Arc<std::sync::atomic::AtomicU8>,
+        /// Engine → reader verdict after ConnectionBind processing.
+        mode_tx: mpsc::Sender<u8>,
     },
     /// One complete RFC 4571 frame (STUN/TURN message or ChannelData).
     Frame {
+        client_addr: SocketAddr,
+        server_addr: SocketAddr,
+        transport: ClientTransport,
+        payload: Vec<u8>,
+    },
+    /// Raw application bytes from a bound RFC 6062 data connection.
+    Raw {
         client_addr: SocketAddr,
         server_addr: SocketAddr,
         transport: ClientTransport,
@@ -169,13 +180,30 @@ pub struct TurnEngine {
     counters: Arc<TurnCounters>,
     tcp_rx: Option<mpsc::Receiver<TcpEvent>>,
     /// Client 5-tuple -> writer channel for TCP/TLS connections.
-    tcp_sinks: HashMap<FiveTuple, mpsc::Sender<Vec<u8>>>,
+    tcp_sinks: HashMap<FiveTuple, mpsc::Sender<ClientWriterCmd>>,
+    /// Client data connection -> reader mode flag.
+    data_raw_flags: HashMap<FiveTuple, Arc<std::sync::atomic::AtomicU8>>,
+    /// Client data connection -> reader verdict channel.
+    data_mode_tx: HashMap<FiveTuple, mpsc::Sender<u8>>,
     /// Peer TCP (RFC 6062 §4) 事件通道。
     peer_rx: Option<mpsc::Receiver<PeerTcpEvent>>,
     /// 同一通道的发送端（spawn_connect 用）。
     peer_sender: Option<mpsc::Sender<PeerTcpEvent>>,
     /// peer SocketAddr -> writer channel（engine 写 peer TCP）。
-    peer_writers: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
+    peer_writers: HashMap<SocketAddr, mpsc::Sender<PeerTcpCommand>>,
+    /// CONNECTION-ID -> pending Connect request. Success is deferred until
+    /// the peer TCP connection is actually established; failure returns 447.
+    pending_connect_tx: HashMap<Vec<u8>, PendingConnect>,
+    /// TCP allocation relay listeners (one per relay address).
+    tcp_relay_listeners: HashMap<SocketAddr, tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingConnect {
+    control: FiveTuple,
+    txid: [u8; 12],
+    response_key: Vec<u8>,
+    algorithm: IntegrityAlgorithm,
 }
 
 impl TurnEngine {
@@ -286,9 +314,13 @@ impl TurnEngine {
                 counters,
                 tcp_rx,
                 tcp_sinks: HashMap::new(),
+                data_raw_flags: HashMap::new(),
+                data_mode_tx: HashMap::new(),
                 peer_rx: None,
                 peer_sender: None,
                 peer_writers: HashMap::new(),
+                pending_connect_tx: HashMap::new(),
+                tcp_relay_listeners: HashMap::new(),
             },
             control,
             None,
@@ -308,6 +340,26 @@ impl TurnEngine {
         engine.peer_rx = Some(peer_rx);
         engine.peer_sender = Some(peer_tx);
         Ok((engine, control, TcpBridge { tx: tcp_tx }))
+    }
+
+    /// Ensure the process-wide Tokio runtime for peer TCP tasks exists and
+    /// return its handle. Called once from `main` and from tests. The runtime
+    /// is intentionally leaked so it lives for the whole process and remains
+    /// usable from synchronous data-plane threads.
+    pub fn ensure_peer_runtime() -> io::Result<tokio::runtime::Handle> {
+        use std::sync::OnceLock;
+        static PEER_RT: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+        if let Some(h) = PEER_RT.get() {
+            return Ok(h.clone());
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let handle = rt.handle().clone();
+        let _ = PEER_RT.set(handle.clone());
+        std::mem::forget(rt);
+        Ok(handle)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -358,6 +410,24 @@ impl TurnEngine {
             for relay_addr in freed {
                 self.close_relay_socket(relay_addr);
             }
+            let stale_peers = self.shard.sweep_pending_tcp(now);
+            for (relay_addr, peer_addr) in stale_peers {
+                self.close_peer_writer(&peer_addr);
+                let stale_ids: Vec<Vec<u8>> = self
+                    .pending_connect_tx
+                    .keys()
+                    .filter(|id| {
+                        self.shard
+                            .connection_by_id(id)
+                            .map(|(_, r, p, _)| r == relay_addr && p == peer_addr)
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+                for id in stale_ids {
+                    self.pending_connect_tx.remove(&id);
+                }
+            }
             self.counters
                 .active_allocations
                 .store(self.shard.active_allocations() as u64, Ordering::Relaxed);
@@ -376,6 +446,8 @@ impl TurnEngine {
                     server_addr,
                     transport,
                     sink,
+                    mode,
+                    mode_tx,
                 }) => {
                     let tuple = FiveTuple {
                         client_addr,
@@ -383,6 +455,8 @@ impl TurnEngine {
                         transport,
                     };
                     self.tcp_sinks.insert(tuple, sink);
+                    self.data_raw_flags.insert(tuple, mode);
+                    self.data_mode_tx.insert(tuple, mode_tx);
                 }
                 Ok(TcpEvent::Frame {
                     client_addr,
@@ -397,6 +471,19 @@ impl TurnEngine {
                     };
                     self.handle_client_payload(&payload, tuple, now);
                 }
+                Ok(TcpEvent::Raw {
+                    client_addr,
+                    server_addr,
+                    transport,
+                    payload,
+                }) => {
+                    let tuple = FiveTuple {
+                        client_addr,
+                        server_addr,
+                        transport,
+                    };
+                    self.handle_client_raw(tuple, &payload, now);
+                }
                 Ok(TcpEvent::Closed {
                     client_addr,
                     server_addr,
@@ -408,13 +495,34 @@ impl TurnEngine {
                         transport,
                     };
                     self.tcp_sinks.remove(&tuple);
-                    // TCP connections own their allocation (RFC 6062 §6.2):
-                    // release immediately instead of waiting for Lifetime.
+                    self.data_raw_flags.remove(&tuple);
+                    self.data_mode_tx.remove(&tuple);
+
+                    // A bound client data connection only tears down its own
+                    // peer connection; the control allocation stays alive.
+                    if let Some((relay_addr, peer_addr)) =
+                        self.shard.remove_data_connection(&tuple)
+                    {
+                        self.close_peer_writer(&peer_addr);
+                        let _ = self.shard.remove_tcp_peer(relay_addr, peer_addr);
+                        continue;
+                    }
+
+                    // Control connection closed: release the whole allocation
+                    // immediately (RFC 6062 §6.2 / RFC 8656).
                     if let Some(username) = self
                         .shard
                         .allocation_username(&tuple)
                         .map(|s| s.to_owned())
                     {
+                        let peers: Vec<SocketAddr> = self
+                            .shard
+                            .tcp_peers_for_control(&tuple)
+                            .into_iter()
+                            .collect();
+                        for peer in peers {
+                            self.close_peer_writer(&peer);
+                        }
                         if let Ok((_lifetime, freed)) =
                             self.shard.refresh(tuple, &username, Some(0), now)
                         {
@@ -441,11 +549,23 @@ impl TurnEngine {
                 Ok(PeerTcpEvent::Connected {
                     relay_addr,
                     peer_addr,
-                    conn_id: _,
+                    conn_id,
                     writer,
                 }) => {
                     self.peer_writers.insert(peer_addr, writer);
-                    let _ = relay_addr; // 仅用作关联，peer_addr 是 writer key
+                    if let Some(pending) = self.pending_connect_tx.remove(&conn_id) {
+                        let attrs = [Attribute::ConnectionId(conn_id.clone())];
+                        if let Ok(wire) = build_response(
+                            0x010A,
+                            &TransactionId::from_bytes(pending.txid),
+                            &attrs,
+                            Some((&pending.response_key, pending.algorithm)),
+                            false,
+                        ) {
+                            let _ = self.send_to_client(pending.control, &wire);
+                        }
+                    }
+                    let _ = relay_addr;
                 }
                 Ok(PeerTcpEvent::Frame {
                     relay_addr,
@@ -459,15 +579,70 @@ impl TurnEngine {
                     peer_addr,
                 }) => {
                     self.peer_writers.remove(&peer_addr);
-                    let _ = self.shard.remove_tcp_peer(relay_addr, peer_addr);
+                    if let Some(peer) = self.shard.remove_tcp_peer(relay_addr, peer_addr) {
+                        if let Some(data_tuple) = peer.client_data {
+                            self.close_client_data(&data_tuple);
+                        }
+                    }
                 }
                 Ok(PeerTcpEvent::ConnectFailed {
-                    relay_addr: _,
-                    peer_addr: _,
+                    relay_addr,
+                    peer_addr,
+                    conn_id,
                     reason: _,
                 }) => {
-                    // shard.connect_peer 在调用时已记录；由 ConnectionAttempt
-                    // Indication 异步告知客户端。这里不需要做额外清理。
+                    self.peer_writers.remove(&peer_addr);
+                    self.shard.remove_tcp_peer(relay_addr, peer_addr);
+                    if let Some(pending) = self.pending_connect_tx.remove(&conn_id) {
+                        self.send_turn_error(
+                            0x011A,
+                            &TransactionId::from_bytes(pending.txid),
+                            pending.control,
+                            &TurnError::ConnectionFailure,
+                            Some((&pending.response_key, pending.algorithm)),
+                        );
+                    }
+                }
+                Ok(PeerTcpEvent::Incoming {
+                    relay_addr,
+                    peer_addr,
+                    stream,
+                }) => {
+                    let conn_id = new_connection_id();
+                    match self.shard.accept_peer_tcp(
+                        relay_addr,
+                        peer_addr,
+                        conn_id.clone(),
+                        now,
+                    ) {
+                        Ok((control, _)) => {
+                            if let Some(events) = self.peer_sender.clone() {
+                                let _ = peer_tcp::spawn_accepted(
+                                    events,
+                                    relay_addr,
+                                    peer_addr,
+                                    conn_id.clone(),
+                                    stream,
+                                );
+                            }
+                            let txid = TransactionId::random();
+                            let attrs = [
+                                Attribute::ConnectionId(conn_id),
+                                Attribute::XorPeerAddress(to_mapped(peer_addr)),
+                            ];
+                            // ConnectionAttempt has no MESSAGE-INTEGRITY: it is
+                            // an indication sent on the authenticated control
+                            // connection (RFC 6062 §5.3).
+                            if let Ok(wire) = build_response(0x001C, &txid, &attrs, None, false) {
+                                let _ = self.send_to_client(control, &wire);
+                            }
+                        }
+                        Err(_) => {
+                            // No permission / duplicate / unknown relay: drop.
+                            drop(stream);
+                            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => break,
@@ -476,7 +651,8 @@ impl TurnEngine {
         self.peer_rx = Some(rx);
     }
 
-    /// peer TCP → client 的转发（ChannelData 或 Data Indication）。
+    /// Peer TCP → client。已 ConnectionBind 的数据连接收到原始字节；
+    /// 未绑定的 pending 连接在绑定前不转发任何应用数据（RFC 6062 §4.5）。
     fn forward_peer_tcp_to_client(
         &mut self,
         relay_addr: SocketAddr,
@@ -484,41 +660,66 @@ impl TurnEngine {
         payload: &[u8],
         now: u64,
     ) {
-        let Ok((five_tuple, bound_ch)) = self
+        let Some((control_tuple, _relay, _peer, bound)) = self
             .shard
-            .authorize_peer_to_client(relay_addr, peer_addr, payload.len(), now)
+            .connection_by_id_for_peer(relay_addr, peer_addr)
         else {
+            return;
+        };
+        let Some(data_tuple) = self.shard.data_tuple_for_peer(relay_addr, peer_addr) else {
+            let _ = (control_tuple, bound, now);
+            return;
+        };
+        if !bound {
+            return;
+        }
+        // Rate limit per allocation, but do not create permissions or wrap
+        // bytes: TCP data connections are raw octet streams.
+        if !self.shard.allow_tcp_payload(relay_addr, payload.len(), now) {
+            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if let Some(sink) = self.tcp_sinks.get(&data_tuple) {
+            if sink.send(ClientWriterCmd::Raw(payload.to_vec())).is_ok() {
+                self.counters.relayed_packets_p2c.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .relayed_bytes_p2c
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Raw bytes from a bound client data connection → peer TCP.
+    fn handle_client_raw(&mut self, data_tuple: FiveTuple, payload: &[u8], now: u64) {
+        let Some((relay_addr, peer_addr)) = self.shard.data_connection_peer(&data_tuple) else {
             self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if let Some(ch) = bound_ch {
-            // ChannelData fast path。peer TCP 是裸数据（不是 UDP 上的 ChannelData），
-            // 需要用 encode_channel_data 包装。TCP 帧不需要 4 字节填充（peer→client
-            // 的回包在 client 侧走 ChannelData 正常解包）。
-            let mut send_buf = [0u8; 65_536];
-            if let Some(written) = encode_channel_data(ch, payload, false, &mut send_buf) {
-                if self.send_to_client(five_tuple, &send_buf[..written]).is_ok() {
-                    self.counters.relayed_packets_p2c.fetch_add(1, Ordering::Relaxed);
-                    self.counters
-                        .relayed_bytes_p2c
-                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                }
-            }
-        } else {
-            let txid = TransactionId::random();
-            let attrs = [
-                Attribute::XorPeerAddress(to_mapped(peer_addr)),
-                Attribute::Data(payload.to_vec()),
-            ];
-            if let Ok(wire) = build_response(0x0017, &txid, &attrs, None, false) {
-                if self.send_to_client(five_tuple, &wire).is_ok() {
-                    self.counters.relayed_packets_p2c.fetch_add(1, Ordering::Relaxed);
-                    self.counters
-                        .relayed_bytes_p2c
-                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                }
+        if !self.shard.allow_tcp_payload(relay_addr, payload.len(), now) {
+            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if let Some(writer) = self.peer_writers.get(&peer_addr) {
+            if writer.send(PeerTcpCommand::Data(payload.to_vec())).is_ok() {
+                self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .relayed_bytes_c2p
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
             }
         }
+    }
+
+    fn close_peer_writer(&mut self, peer_addr: &SocketAddr) {
+        if let Some(writer) = self.peer_writers.remove(peer_addr) {
+            let _ = writer.send(PeerTcpCommand::Close);
+        }
+    }
+
+    fn close_client_data(&mut self, tuple: &FiveTuple) {
+        if let Some(sink) = self.tcp_sinks.remove(tuple) {
+            let _ = sink.send(ClientWriterCmd::Close);
+        }
+        self.data_raw_flags.remove(tuple);
     }
 
     /// Send a STUN/TURN/ChannelData payload back to the client. UDP uses the
@@ -530,7 +731,7 @@ impl TurnEngine {
                 .tcp_sinks
                 .get(&tuple)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "TCP connection gone"))?
-                .send(payload.to_vec())
+                .send(ClientWriterCmd::Frame(payload.to_vec()))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP writer gone")),
         }
     }
@@ -558,22 +759,20 @@ impl TurnEngine {
                     .authorize_channel_to_peer(five_tuple, ch, payload.len(), now)
                 {
                     Ok((relay_addr, peer_addr)) => {
-                        // RFC 6062 §4: peer TCP writer 存在 → 写 TCP，否则 relay UDP。
-                        let sent = if let Some(writer) = self.peer_writers.get(&peer_addr) {
-                            writer.send(payload.to_vec()).map(|_| true).unwrap_or(false)
-                        } else if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
+                        // RFC 6062 TCP allocations use dedicated raw data
+                        // connections, never Send Indications. UDP relay only.
+                        if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
                             if let Some((_, sock)) = self.relays_by_token.get(&tok) {
-                                sock.send_to(payload, peer_addr).map(|_| true).unwrap_or(false)
-                            } else {
-                                false
+                                let sent = sock
+                                    .send_to(payload, peer_addr)
+                                    .map(|_| true)
+                                    .unwrap_or(false);
+                                if sent {
+                                    self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
+                                    self.counters.relayed_bytes_c2p.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                    return;
+                                }
                             }
-                        } else {
-                            false
-                        };
-                        if sent {
-                            self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
-                            self.counters.relayed_bytes_c2p.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                            return;
                         }
                     }
                     Err(_) => {
@@ -613,25 +812,16 @@ impl TurnEngine {
                         .shard
                         .authorize_client_to_peer(five_tuple, peer, body.len(), now)
                     {
-                        Ok(_relay_addr) => {
-                            // RFC 6062 §4: peer TCP 连接存在 → 写 TCP，否则走 UDP relay。
-                            let sent = if let Some(writer) = self.peer_writers.get(&peer) {
-                                writer.send(body.to_vec()).map(|_| true).unwrap_or(false)
-                            } else {
-                                let relay_addr = _relay_addr;
-                                if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
-                                    if let Some((_, sock)) = self.relays_by_token.get(&tok) {
-                                        sock.send_to(body, peer).map(|_| true).unwrap_or(false)
-                                    } else {
-                                        false
+                        Ok(relay_addr) => {
+                            // UDP allocations relay via their UDP socket.
+                            // TCP allocations must use a bound data connection.
+                            if let Some(&tok) = self.token_by_relay.get(&relay_addr) {
+                                if let Some((_, sock)) = self.relays_by_token.get(&tok) {
+                                    if sock.send_to(body, peer).is_ok() {
+                                        self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
+                                        self.counters.relayed_bytes_c2p.fetch_add(body.len() as u64, Ordering::Relaxed);
                                     }
-                                } else {
-                                    false
                                 }
-                            };
-                            if sent {
-                                self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
-                                self.counters.relayed_bytes_c2p.fetch_add(body.len() as u64, Ordering::Relaxed);
                             }
                         }
                         Err(_) => {
@@ -651,11 +841,7 @@ impl TurnEngine {
                 for attr in &msg.attributes {
                     match attr {
                         Attribute::RequestedTransport(proto) => {
-                            req_transport = Some(if proto.eq_ignore_ascii_case("UDP") {
-                                TRANSPORT_UDP
-                            } else {
-                                6
-                            });
+                            req_transport = Some(*proto);
                         }
                         Attribute::Lifetime(lt) => req_lifetime = Some(*lt),
                         _ => {}
@@ -667,7 +853,12 @@ impl TurnEngine {
                     .allocate(five_tuple, &ctx.username, proto, req_lifetime, now)
                 {
                     Ok(res) => {
-                        if self.open_relay_socket(res.relay_addr).is_err() {
+                        let opened = if proto == TRANSPORT_TCP {
+                            self.open_tcp_relay_listener(res.relay_addr)
+                        } else {
+                            self.open_relay_socket(res.relay_addr)
+                        };
+                        if opened.is_err() {
                             let _ = self.shard.refresh(five_tuple, &ctx.username, Some(0), now);
                             self.send_turn_error(
                                 0x0113,
@@ -824,62 +1015,149 @@ impl TurnEngine {
                     ),
                 }
             }
-            // RFC 6062 §4 Connect handler。乐观回复 Success，后台异步 connect peer。
+            // RFC 6062 §5.2 Connect。CONNECTION-ID 由服务端生成并在成功
+            // 响应中返回；真正的 peer 连接结果异步到达，失败回 447。
             (Method::Connect, Class::Request) => {
                 let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x011A, &txid, five_tuple, now) else {
                     return;
                 };
                 let mut peer_addr = None;
-                let mut conn_id: Option<Vec<u8>> = None;
                 for attr in &msg.attributes {
-                    match attr {
-                        Attribute::XorPeerAddress(addr) => peer_addr = Some(from_mapped(addr)),
-                        Attribute::ConnectionId(id) => conn_id = Some(id.clone()),
-                        _ => {}
+                    if let Attribute::XorPeerAddress(addr) = attr {
+                        peer_addr = Some(from_mapped(addr));
                     }
                 }
-                match (peer_addr, conn_id) {
-                    (Some(peer), Some(id)) => {
-                        match self.shard.connect_peer(
-                            five_tuple, &ctx.username, peer, id.clone(), now,
-                        ) {
-                            Ok(relay_addr) => {
-                                // 启动后台 peer TCP connector。
-                                if let Some(sender) = self.peer_sender.clone() {
-                                    let _ = peer_tcp::spawn_connect(
-                                        sender,
-                                        relay_addr,
-                                        peer,
-                                        id,
-                                    );
-                                }
-                                // 乐观回复 Connect Success。
-                                if let Ok(wire) = build_response(
-                                    0x010A,
-                                    &txid,
-                                    &[],
-                                    Some((&ctx.response_key, ctx.algorithm)),
-                                    false,
-                                ) {
-                                    let _ = self.send_to_client(five_tuple, &wire);
-                                }
-                            }
-                            Err(e) => self.send_turn_error(
-                                0x011A,
-                                &txid,
-                                five_tuple,
-                                &e,
-                                Some((&ctx.response_key, ctx.algorithm)),
-                            ),
-                        }
-                    }
-                    _ => self.send_turn_error(
+                let Some(peer) = peer_addr else {
+                    self.send_turn_error(
                         0x011A,
                         &txid,
                         five_tuple,
-                        &TurnError::BadRequest("missing XOR-PEER-ADDRESS or CONNECTION-ID"),
+                        &TurnError::BadRequest("missing XOR-PEER-ADDRESS"),
+                        Some((&ctx.response_key, ctx.algorithm)),
+                    );
+                    return;
+                };
+
+                let conn_id = new_connection_id();
+                match self.shard.connect_peer(
+                    five_tuple,
+                    &ctx.username,
+                    peer,
+                    conn_id.clone(),
+                    now,
+                ) {
+                    Ok(relay_addr) => {
+                        let txid_bytes = *txid.as_bytes();
+                        self.pending_connect_tx.insert(
+                            conn_id.clone(),
+                            PendingConnect {
+                                control: five_tuple,
+                                txid: txid_bytes,
+                                response_key: ctx.response_key.clone(),
+                                algorithm: ctx.algorithm,
+                            },
+                        );
+                        if let Some(sender) = self.peer_sender.clone() {
+                            if let Err(_e) = peer_tcp::spawn_connect(
+                                sender,
+                                relay_addr,
+                                peer,
+                                conn_id.clone(),
+                                txid_bytes,
+                            ) {
+                                self.shard.remove_tcp_peer(relay_addr, peer);
+                                self.pending_connect_tx.remove(&conn_id);
+                                self.send_turn_error(
+                                    0x011A,
+                                    &txid,
+                                    five_tuple,
+                                    &TurnError::InsufficientCapacity("peer connector unavailable"),
+                                    Some((&ctx.response_key, ctx.algorithm)),
+                                );
+                                return;
+                            }
+                        }
+                        // Success is sent by `drain_peer_events` only after
+                        // the peer TCP handshake completes (RFC 6062 §5.2);
+                        // failure is reported asynchronously as 447.
+                    }
+                    Err(e) => self.send_turn_error(
+                        0x011A,
+                        &txid,
+                        five_tuple,
+                        &e,
                         Some((&ctx.response_key, ctx.algorithm)),
                     ),
+                }
+            }
+            // RFC 6062 §5.4：新客户端 TCP 数据连接用 CONNECTION-ID 绑定
+            // 到 pending peer 连接；成功后该连接切换为裸字节流。
+            (Method::ConnectionBind, Class::Request) => {
+                let Some(ctx) = self.authenticate_or_challenge(data, &msg.attributes, 0x011B, &txid, five_tuple, now) else {
+                    // The reader is waiting for a verdict after this frame;
+                    // an auth challenge means it should keep framing.
+                    if let Some(tx) = self.data_mode_tx.get(&five_tuple) {
+                        let _ = tx.send(crate::tcp_frontend::CLIENT_MODE_FRAMED);
+                    }
+                    return;
+                };
+                let mut conn_id = None;
+                for attr in &msg.attributes {
+                    if let Attribute::ConnectionId(id) = attr {
+                        conn_id = Some(id.clone());
+                    }
+                }
+                let Some(conn_id) = conn_id else {
+                    self.send_turn_error(
+                        0x011B,
+                        &txid,
+                        five_tuple,
+                        &TurnError::BadRequest("missing CONNECTION-ID"),
+                        Some((&ctx.response_key, ctx.algorithm)),
+                    );
+                    if let Some(tx) = self.data_mode_tx.get(&five_tuple) {
+                        let _ = tx.send(crate::tcp_frontend::CLIENT_MODE_FRAMED);
+                    }
+                    return;
+                };
+                match self.shard.bind_data_connection(
+                    five_tuple,
+                    &ctx.username,
+                    &conn_id,
+                    now,
+                ) {
+                    Ok((_relay_addr, peer_addr)) => {
+                        let attrs = [Attribute::ConnectionId(conn_id)];
+                        if let Ok(wire) = build_response(
+                            0x010B,
+                            &txid,
+                            &attrs,
+                            Some((&ctx.response_key, ctx.algorithm)),
+                            false,
+                        ) {
+                            let _ = self.send_to_client(five_tuple, &wire);
+                        }
+                        // Release the reader thread into raw mode only after
+                        // the success frame has been queued. It is blocked
+                        // waiting for this verdict, so no data bytes can be
+                        // misparsed meanwhile.
+                        if let Some(tx) = self.data_mode_tx.get(&five_tuple) {
+                            let _ = tx.send(crate::tcp_frontend::CLIENT_MODE_RAW);
+                        }
+                        let _ = peer_addr;
+                    }
+                    Err(e) => {
+                        self.send_turn_error(
+                            0x011B,
+                            &txid,
+                            five_tuple,
+                            &e,
+                            Some((&ctx.response_key, ctx.algorithm)),
+                        );
+                        if let Some(tx) = self.data_mode_tx.get(&five_tuple) {
+                            let _ = tx.send(crate::tcp_frontend::CLIENT_MODE_FRAMED);
+                        }
+                    }
                 }
             }
             _ => {
@@ -1055,6 +1333,24 @@ impl TurnEngine {
                 }
             }
         }
+        if let Some(handle) = self.tcp_relay_listeners.remove(&relay_addr) {
+            handle.abort();
+        }
+    }
+
+    fn open_tcp_relay_listener(&mut self, relay_addr: SocketAddr) -> io::Result<()> {
+        if self.tcp_relay_listeners.contains_key(&relay_addr) {
+            return Ok(());
+        }
+        let Some(events) = self.peer_sender.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "peer TCP event channel unavailable",
+            ));
+        };
+        let handle = peer_tcp::spawn_relay_listener(events, relay_addr)?;
+        self.tcp_relay_listeners.insert(relay_addr, handle);
+        Ok(())
     }
 }
 
@@ -1063,4 +1359,15 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Generate an 8-octet CONNECTION-ID (legal lengths: 1/4/8/16).
+fn new_connection_id() -> Vec<u8> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = vec![0u8; 8];
+    for chunk in out.chunks_mut(8) {
+        let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        chunk.copy_from_slice(&random.to_le_bytes()[..chunk.len()]);
+    }
+    out
 }

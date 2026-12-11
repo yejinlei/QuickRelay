@@ -71,7 +71,7 @@ fn turn_full_relay_and_channel_data_e2e() {
     let req1 = build_response(
         0x0003,
         &tx1,
-        &[Attribute::RequestedTransport("UDP".into())],
+        &[Attribute::RequestedTransport(17)],
         None,
         false,
     )
@@ -102,7 +102,7 @@ fn turn_full_relay_and_channel_data_e2e() {
         0x0003,
         &tx2,
         &[
-            Attribute::RequestedTransport("UDP".into()),
+            Attribute::RequestedTransport(17),
             Attribute::Username("alice".into()),
             Attribute::Realm(realm.clone()),
             Attribute::Nonce(nonce.clone()),

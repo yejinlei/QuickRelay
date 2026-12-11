@@ -19,6 +19,10 @@ pub const PERMISSION_LIFETIME_SECS: u64 = 300;
 pub const CHANNEL_LIFETIME_SECS: u64 = 600;
 /// UDP protocol number for REQUESTED-TRANSPORT (RFC 8656 §7.1).
 pub const TRANSPORT_UDP: u8 = 17;
+/// TCP protocol number for REQUESTED-TRANSPORT (RFC 6062 §4.1).
+pub const TRANSPORT_TCP: u8 = 6;
+/// Pending/unbound RFC 6062 data connection lifetime (seconds).
+pub const TCP_CONNECT_PENDING_SECS: u64 = 60;
 
 /// Transport protocol of the client-to-server leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,6 +105,20 @@ pub fn is_peer_ip_denied(ip: IpAddr, block_metadata: bool, block_loopback: bool)
     false
 }
 
+/// RFC 6062 TCP relay connection state (one peer TCP connection per entry).
+#[derive(Debug, Clone)]
+pub struct TcpPeer {
+    /// Server-generated CONNECTION-ID (8 random octets).
+    pub conn_id: Vec<u8>,
+    /// Peer transport address.
+    pub peer_addr: SocketAddr,
+    /// Client data connection 5-tuple once `ConnectionBind` succeeds.
+    /// `None` means the peer socket is waiting for the client to bind it.
+    pub client_data: Option<FiveTuple>,
+    /// Seconds after which an unbound incoming/outgoing connection is closed.
+    pub expires_at: u64,
+}
+
 /// Active TURN allocation state.
 #[derive(Debug)]
 pub struct Allocation {
@@ -109,6 +127,10 @@ pub struct Allocation {
     pub relay_addr: SocketAddr,
     pub username: String,
     pub expires_at: u64,
+    /// REQUESTED-TRANSPORT: 17 (UDP) or 6 (TCP, RFC 6062).
+    pub requested_transport: u8,
+    /// RFC 6062 control connection (the 5-tuple that owns the allocation).
+    pub control_tuple: FiveTuple,
     /// Peer IP -> expiry timestamp (seconds).
     pub permissions: HashMap<IpAddr, u64>,
     /// Channel number -> (peer SocketAddr, expiry timestamp).
@@ -117,10 +139,8 @@ pub struct Allocation {
     pub channels_by_peer: HashMap<SocketAddr, u16>,
     /// Per-allocation bandwidth limiter (retained at creation rate per architecture.md §9.4).
     pub rate_limiter: TokenBucket,
-    /// RFC 6062 Connect mode: peer SocketAddr -> connection-id. A peer TCP
-    /// connection managed outside this shard (in the engine) is implied for
-    /// every entry here. The shard does not hold the TCP socket itself.
-    pub tcp_peers: HashMap<SocketAddr, Vec<u8>>,
+    /// RFC 6062 peer TCP connections keyed by peer transport address.
+    pub tcp_peers: HashMap<SocketAddr, TcpPeer>,
 }
 
 /// Min-heap entry for non-O(N) allocation expiry.
@@ -147,6 +167,9 @@ pub struct AllocShard {
     port_pool: PortPool,
     by_id: HashMap<u64, Allocation>,
     by_tuple: HashMap<FiveTuple, u64>,
+    /// Bound RFC 6062 client data connections -> allocation id. Data tuples
+    /// never own an allocation (only the control 5-tuple does).
+    data_tuples: HashMap<FiveTuple, u64>,
     by_relay: HashMap<SocketAddr, u64>,
     user_counts: HashMap<String, usize>,
     expiry_heap: BinaryHeap<Reverse<ExpiryEntry>>,
@@ -162,6 +185,7 @@ impl AllocShard {
             port_pool,
             by_id: HashMap::new(),
             by_tuple: HashMap::new(),
+            data_tuples: HashMap::new(),
             by_relay: HashMap::new(),
             user_counts: HashMap::new(),
             expiry_heap: BinaryHeap::new(),
@@ -205,7 +229,11 @@ impl AllocShard {
         requested_lifetime: Option<u32>,
         now_secs: u64,
     ) -> Result<AllocateResult, TurnError> {
-        if requested_transport != TRANSPORT_UDP {
+        if requested_transport != TRANSPORT_UDP && requested_transport != TRANSPORT_TCP {
+            return Err(TurnError::UnsupportedTransport);
+        }
+        // TCP allocations can only be requested on a TCP/TLS control connection.
+        if requested_transport == TRANSPORT_TCP && five_tuple.transport == ClientTransport::Udp {
             return Err(TurnError::UnsupportedTransport);
         }
         if self.by_tuple.contains_key(&five_tuple) {
@@ -254,6 +282,8 @@ impl AllocShard {
             relay_addr,
             username: username.to_owned(),
             expires_at,
+            requested_transport,
+            control_tuple: five_tuple,
             permissions: HashMap::new(),
             channels_by_num: HashMap::new(),
             channels_by_peer: HashMap::new(),
@@ -451,8 +481,9 @@ impl AllocShard {
         Ok(alloc.relay_addr)
     }
 
-    /// RFC 6062 §4: 记录一个通过 Connect 建立的 peer TCP 连接。
-    /// 不持有 socket；只记录元数据。
+    /// RFC 6062 §5.2: register an outgoing Connect attempt. The CONNECTION-ID
+    /// is server-generated and the peer socket is pending until the client
+    /// opens a data connection and sends ConnectionBind.
     pub fn connect_peer(
         &mut self,
         five_tuple: FiveTuple,
@@ -482,28 +513,270 @@ impl AllocShard {
         if alloc.expires_at <= now_secs {
             return Err(TurnError::AllocationMismatch("allocation expired"));
         }
-        if alloc.tcp_peers.contains_key(&peer_addr) {
-            return Err(TurnError::BadRequest("peer already connected via TCP"));
+        if alloc.requested_transport != TRANSPORT_TCP {
+            return Err(TurnError::UnsupportedTransport);
         }
-        // 自动建 permission（Connect 隐含 CreatePermission 语义）。
+        if alloc.tcp_peers.contains_key(&peer_addr) {
+            return Err(TurnError::ConnectionAlreadyExists);
+        }
+        // Connect implicitly installs a permission for the peer IP (RFC 6062 §5.2).
         let perm_exp = now_secs.saturating_add(PERMISSION_LIFETIME_SECS);
         alloc.permissions.insert(peer_addr.ip(), perm_exp);
-        alloc.tcp_peers.insert(peer_addr, conn_id);
+        alloc.tcp_peers.insert(
+            peer_addr,
+            TcpPeer {
+                conn_id,
+                peer_addr,
+                client_data: None,
+                expires_at: now_secs.saturating_add(TCP_CONNECT_PENDING_SECS),
+            },
+        );
         Ok(alloc.relay_addr)
     }
 
-    /// 连接失败或 peer 主动断开时，从 allocation 移除 TCP peer 记录。
+    /// RFC 6062 §5.3: register an inbound peer connection after permission
+    /// checks. Returns the control 5-tuple that must receive the
+    /// ConnectionAttempt indication plus the generated CONNECTION-ID.
+    pub fn accept_peer_tcp(
+        &mut self,
+        relay_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        conn_id: Vec<u8>,
+        now_secs: u64,
+    ) -> Result<(FiveTuple, Vec<u8>), TurnError> {
+        if is_peer_ip_denied(
+            peer_addr.ip(),
+            self.config.block_metadata_peers,
+            self.config.block_loopback_peers,
+        ) {
+            return Err(TurnError::Forbidden("peer IP blocked by SSRF policy"));
+        }
+        let id = *self
+            .by_relay
+            .get(&relay_addr)
+            .ok_or(TurnError::AllocationMismatch("unknown relay address"))?;
+        let alloc = self
+            .by_id
+            .get_mut(&id)
+            .ok_or(TurnError::AllocationMismatch("allocation missing"))?;
+        if alloc.expires_at <= now_secs {
+            return Err(TurnError::AllocationMismatch("allocation expired"));
+        }
+        if alloc.requested_transport != TRANSPORT_TCP {
+            return Err(TurnError::UnsupportedTransport);
+        }
+        let perm_ok = alloc
+            .permissions
+            .get(&peer_addr.ip())
+            .map(|&exp| exp > now_secs)
+            .unwrap_or(false);
+        if !perm_ok {
+            return Err(TurnError::Forbidden("no permission for peer"));
+        }
+        if alloc.tcp_peers.contains_key(&peer_addr) {
+            return Err(TurnError::ConnectionAlreadyExists);
+        }
+        alloc.tcp_peers.insert(
+            peer_addr,
+            TcpPeer {
+                conn_id: conn_id.clone(),
+                peer_addr,
+                client_data: None,
+                expires_at: now_secs.saturating_add(TCP_CONNECT_PENDING_SECS),
+            },
+        );
+        Ok((alloc.control_tuple, conn_id))
+    }
+
+    /// RFC 6062 §5.4: bind a new client data connection to a pending
+    /// CONNECTION-ID. `username` must match the allocation owner.
+    pub fn bind_data_connection(
+        &mut self,
+        data_tuple: FiveTuple,
+        username: &str,
+        conn_id: &[u8],
+        now_secs: u64,
+    ) -> Result<(SocketAddr, SocketAddr), TurnError> {
+        let mut found: Option<(u64, SocketAddr, SocketAddr)> = None;
+        for (&id, alloc) in &self.by_id {
+            if alloc.username != username || alloc.expires_at <= now_secs {
+                continue;
+            }
+            for (&peer_addr, peer) in &alloc.tcp_peers {
+                if peer.conn_id == conn_id {
+                    if peer.client_data.is_some() {
+                        return Err(TurnError::ConnectionAlreadyExists);
+                    }
+                    found = Some((id, alloc.relay_addr, peer_addr));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((id, relay_addr, peer_addr)) = found else {
+            return Err(TurnError::AllocationMismatch("unknown CONNECTION-ID"));
+        };
+        let alloc = self
+            .by_id
+            .get_mut(&id)
+            .ok_or(TurnError::AllocationMismatch("allocation missing"))?;
+        let peer = alloc
+            .tcp_peers
+            .get_mut(&peer_addr)
+            .ok_or(TurnError::AllocationMismatch("peer connection missing"))?;
+        peer.client_data = Some(data_tuple);
+        peer.expires_at = u64::MAX;
+        self.data_tuples.insert(data_tuple, id);
+        Ok((relay_addr, peer_addr))
+    }
+
+    /// Resolve a bound client data connection to `(relay, peer)`.
+    pub fn data_connection_peer(
+        &self,
+        data_tuple: &FiveTuple,
+    ) -> Option<(SocketAddr, SocketAddr)> {
+        let id = *self.data_tuples.get(data_tuple)?;
+        let alloc = self.by_id.get(&id)?;
+        for (&peer_addr, peer) in &alloc.tcp_peers {
+            if peer.client_data == Some(*data_tuple) {
+                return Some((alloc.relay_addr, peer_addr));
+            }
+        }
+        None
+    }
+
+    /// Whether this 5-tuple is a bound RFC 6062 data connection.
+    pub fn is_data_connection(&self, data_tuple: &FiveTuple) -> bool {
+        self.data_tuples.contains_key(data_tuple)
+    }
+
+    /// All peer addresses belonging to the allocation owned by `control`.
+    pub fn tcp_peers_for_control(&self, control: &FiveTuple) -> Vec<SocketAddr> {
+        let Some(&id) = self.by_tuple.get(control) else {
+            return Vec::new();
+        };
+        self.by_id
+            .get(&id)
+            .map(|a| a.tcp_peers.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Look up a specific relay/peer TCP connection.
+    pub fn connection_by_id_for_peer(
+        &self,
+        relay_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    ) -> Option<(FiveTuple, SocketAddr, SocketAddr, bool)> {
+        let id = *self.by_relay.get(&relay_addr)?;
+        let alloc = self.by_id.get(&id)?;
+        let peer = alloc.tcp_peers.get(&peer_addr)?;
+        Some((
+            alloc.control_tuple,
+            alloc.relay_addr,
+            peer.peer_addr,
+            peer.client_data.is_some(),
+        ))
+    }
+
+    /// Client data tuple bound to a relay/peer connection.
+    pub fn data_tuple_for_peer(
+        &self,
+        relay_addr: SocketAddr,
+        peer_addr: SocketAddr,
+    ) -> Option<FiveTuple> {
+        let id = *self.by_relay.get(&relay_addr)?;
+        self.by_id
+            .get(&id)?
+            .tcp_peers
+            .get(&peer_addr)?
+            .client_data
+    }
+
+    /// Apply the per-allocation token bucket to raw TCP payload.
+    pub fn allow_tcp_payload(
+        &mut self,
+        relay_addr: SocketAddr,
+        len: usize,
+        now_secs: u64,
+    ) -> bool {
+        let Some(&id) = self.by_relay.get(&relay_addr) else {
+            return false;
+        };
+        let Some(alloc) = self.by_id.get_mut(&id) else {
+            return false;
+        };
+        alloc.expires_at > now_secs && alloc.rate_limiter.allow(len as u64, now_secs)
+    }
+
+    /// Resolve the control 5-tuple and peer for a CONNECTION-ID.
+    pub fn connection_by_id(
+        &self,
+        conn_id: &[u8],
+    ) -> Option<(FiveTuple, SocketAddr, SocketAddr, bool)> {
+        for alloc in self.by_id.values() {
+            for (&peer_addr, peer) in &alloc.tcp_peers {
+                if peer.conn_id == conn_id {
+                    return Some((
+                        alloc.control_tuple,
+                        alloc.relay_addr,
+                        peer_addr,
+                        peer.client_data.is_some(),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Remove a peer TCP connection and return its bound client data tuple,
+    /// if any.
     pub fn remove_tcp_peer(
         &mut self,
         relay_addr: SocketAddr,
         peer_addr: SocketAddr,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<TcpPeer> {
         let id = *self.by_relay.get(&relay_addr)?;
         let alloc = self.by_id.get_mut(&id)?;
         alloc.tcp_peers.remove(&peer_addr)
     }
 
-    /// 查询 relay 对应的 allocation 是否对 peer 有活跃的 TCP 连接。
+    /// Remove the connection bound to a client data 5-tuple.
+    pub fn remove_data_connection(
+        &mut self,
+        data_tuple: &FiveTuple,
+    ) -> Option<(SocketAddr, SocketAddr)> {
+        let id = self.data_tuples.remove(data_tuple)?;
+        let alloc = self.by_id.get_mut(&id)?;
+        let peer_addr = alloc
+            .tcp_peers
+            .iter()
+            .find_map(|(&peer, conn)| (conn.client_data == Some(*data_tuple)).then_some(peer))?;
+        let peer = alloc.tcp_peers.remove(&peer_addr)?;
+        Some((alloc.relay_addr, peer.peer_addr))
+    }
+
+    /// Expire unbound peer connections. Returns `(relay, peer)` pairs whose
+    /// sockets the engine must close.
+    pub fn sweep_pending_tcp(&mut self, now_secs: u64) -> Vec<(SocketAddr, SocketAddr)> {
+        let mut expired = Vec::new();
+        for alloc in self.by_id.values_mut() {
+            let stale: Vec<SocketAddr> = alloc
+                .tcp_peers
+                .iter()
+                .filter(|(_, peer)| peer.client_data.is_none() && peer.expires_at <= now_secs)
+                .map(|(&addr, _)| addr)
+                .collect();
+            for peer_addr in stale {
+                alloc.tcp_peers.remove(&peer_addr);
+                expired.push((alloc.relay_addr, peer_addr));
+            }
+        }
+        expired
+    }
+
+    /// Query whether a peer TCP connection exists for the given relay/peer.
     pub fn has_tcp_peer(&self, relay_addr: SocketAddr, peer_addr: SocketAddr) -> bool {
         let Some(&id) = self.by_relay.get(&relay_addr) else {
             return false;
@@ -514,16 +787,13 @@ impl AllocShard {
             .unwrap_or(false)
     }
 
-    /// 按 CONNECTION-ID 查找 TCP peer（用于 ConnectionAttempt Indication 等）。
-    pub fn find_allocation_by_conn_id(&self, conn_id: &[u8]) -> Option<(SocketAddr, SocketAddr)> {
-        for alloc in self.by_id.values() {
-            for (&peer, id) in &alloc.tcp_peers {
-                if id.as_slice() == conn_id {
-                    return Some((alloc.relay_addr, peer));
-                }
-            }
-        }
-        None
+    /// Backwards-compatible lookup: control tuple, relay and peer by ID.
+    pub fn find_allocation_by_conn_id(
+        &self,
+        conn_id: &[u8],
+    ) -> Option<(SocketAddr, SocketAddr)> {
+        self.connection_by_id(conn_id)
+            .map(|(_, relay, peer, _)| (relay, peer))
     }
 
     /// Authorize a `ChannelData` message (client -> peer). Returns `(relay_addr, peer_addr)`.
@@ -643,6 +913,11 @@ impl AllocShard {
     fn remove_allocation(&mut self, id: u64) -> Option<SocketAddr> {
         let alloc = self.by_id.remove(&id)?;
         self.by_tuple.remove(&alloc.five_tuple);
+        for peer in alloc.tcp_peers.values() {
+            if let Some(data_tuple) = peer.client_data {
+                self.data_tuples.remove(&data_tuple);
+            }
+        }
         self.by_relay.remove(&alloc.relay_addr);
         self.port_pool.release(alloc.relay_addr.port());
         if let Some(cnt) = self.user_counts.get_mut(&alloc.username) {

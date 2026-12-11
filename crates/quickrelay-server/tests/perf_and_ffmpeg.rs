@@ -45,7 +45,7 @@ fn setup_allocation(
     let req1 = build_response(
         0x0003,
         &tx1,
-        &[Attribute::RequestedTransport("UDP".into())],
+        &[Attribute::RequestedTransport(17)],
         None,
         false,
     )
@@ -69,7 +69,7 @@ fn setup_allocation(
         0x0003,
         &tx2,
         &[
-            Attribute::RequestedTransport("UDP".into()),
+            Attribute::RequestedTransport(17),
             Attribute::Username(user.into()),
             Attribute::Realm(realm.clone()),
             Attribute::Nonce(nonce.clone()),
@@ -152,7 +152,7 @@ fn allocate_refresh_p99_latency_and_channel_throughput() {
             0x0003,
             &tx,
             &[
-                Attribute::RequestedTransport("UDP".into()),
+                Attribute::RequestedTransport(17),
                 Attribute::Username("perf".into()),
                 Attribute::Realm(realm.clone()),
                 Attribute::Nonce(nonce.clone()),

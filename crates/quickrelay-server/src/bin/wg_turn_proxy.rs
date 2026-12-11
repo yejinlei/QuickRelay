@@ -81,7 +81,7 @@ fn main() -> Result<(), String> {
     let req1 = build_response(
         0x0003,
         &tx1,
-        &[Attribute::RequestedTransport("UDP".into())],
+        &[Attribute::RequestedTransport(17)],
         None,
         false,
     )
@@ -115,7 +115,7 @@ fn main() -> Result<(), String> {
         0x0003,
         &tx2,
         &[
-            Attribute::RequestedTransport("UDP".into()),
+            Attribute::RequestedTransport(17),
             Attribute::Username(cli.username.clone()),
             Attribute::Realm(realm.clone()),
             Attribute::Nonce(nonce.clone()),

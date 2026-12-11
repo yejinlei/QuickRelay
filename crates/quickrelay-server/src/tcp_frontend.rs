@@ -8,12 +8,20 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use quickrelay_core::ClientTransport;
 
 use crate::turn_engine::{TcpBridge, TcpEvent};
+
+/// RFC 4571 framed STUN/TURN traffic (normal control connection).
+pub const CLIENT_MODE_FRAMED: u8 = 0;
+/// Bound RFC 6062 data connection: raw octet stream.
+pub const CLIENT_MODE_RAW: u8 = 1;
+/// ConnectionBind was rejected; resume framed parsing and allow retry.
+pub const CLIENT_MODE_BIND_REJECTED: u8 = 2;
 
 /// Spawn the plaintext TCP acceptor. Returns immediately; the acceptor runs
 /// until the listener is closed by process exit.
@@ -28,6 +36,21 @@ pub fn spawn_tcp_listener(
         .name("quickrelay-tcp-accept".into())
         .spawn(move || accept_loop(listener, bridge, server_addr, ClientTransport::Tcp))?;
     Ok(local_addr)
+}
+
+/// Commands from the engine to a client TCP/TLS connection writer.
+#[derive(Debug)]
+pub enum ClientWriterCmd {
+    /// A complete STUN/TURN/ChannelData payload; add RFC 4571 framing.
+    Frame(Vec<u8>),
+    /// Raw application bytes on a bound RFC 6062 data connection; no framing.
+    Raw(Vec<u8>),
+    /// Close the connection (peer half closed / allocation released).
+    Close,
+    /// Switch the reader to raw bytes after a successful ConnectionBind.
+    SetRaw,
+    /// ConnectionBind failed; keep the connection framed for a retry.
+    BindRejected,
 }
 
 fn accept_loop(
@@ -62,55 +85,112 @@ fn spawn_connection(
     };
     let mut writer = stream;
 
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::channel::<ClientWriterCmd>();
+    let mode = Arc::new(AtomicU8::new(CLIENT_MODE_FRAMED));
+    let (mode_tx, mode_rx) = mpsc::channel::<u8>();
     let _ = bridge.send(TcpEvent::Connected {
         client_addr,
         server_addr,
         transport,
         sink: tx,
+        mode: Arc::clone(&mode),
+        mode_tx,
     });
 
-    // Writer thread: engine payload -> RFC 4571 frame.
+    // Writer thread: engine commands -> RFC 4571 frames or raw bytes.
+    let mode_for_writer = Arc::clone(&mode);
     thread::Builder::new()
         .name(format!("qr-tcp-write-{}", client_addr.port()))
         .spawn(move || {
-            while let Ok(payload) = rx.recv() {
-                if payload.len() > u16::MAX as usize {
-                    break;
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    ClientWriterCmd::Frame(payload) => {
+                        if payload.len() > u16::MAX as usize {
+                            break;
+                        }
+                        let len = (payload.len() as u16).to_be_bytes();
+                        if writer.write_all(&len).is_err()
+                            || writer.write_all(&payload).is_err()
+                        {
+                            break;
+                        }
+                        let _ = writer.flush();
+                    }
+                    ClientWriterCmd::Raw(payload) => {
+                        if writer.write_all(&payload).is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                    }
+                    ClientWriterCmd::SetRaw => {
+                        mode_for_writer.store(CLIENT_MODE_RAW, Ordering::Release);
+                    }
+                    ClientWriterCmd::BindRejected => {
+                        mode_for_writer.store(CLIENT_MODE_FRAMED, Ordering::Release);
+                    }
+                    ClientWriterCmd::Close => break,
                 }
-                let len = (payload.len() as u16).to_be_bytes();
-                if writer.write_all(&len).is_err() || writer.write_all(&payload).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
             }
         })
         .ok();
 
-    // Reader thread: RFC 4571 frames -> engine.
+    // Reader thread. Before ConnectionBind the connection speaks RFC 4571
+    // frames. A ConnectionBind frame is delivered to the engine and the
+    // reader waits for its verdict on `mode_rx` before touching the socket
+    // again — this prevents raw application bytes from being misparsed as a
+    // length prefix while the engine is still processing the bind.
     thread::Builder::new()
         .name(format!("qr-tcp-read-{}", client_addr.port()))
         .spawn(move || {
+            let mut raw_buf = [0u8; 65_536];
             loop {
-                let mut len_buf = [0u8; 2];
-                if read_exact_or_eof(&mut reader, &mut len_buf).is_err() {
-                    break;
-                }
-                let len = u16::from_be_bytes(len_buf) as usize;
-                let mut payload = vec![0u8; len];
-                if reader.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                if bridge
-                    .send(TcpEvent::Frame {
-                        client_addr,
-                        server_addr,
-                        transport,
-                        payload,
-                    })
-                    .is_err()
-                {
-                    break;
+                match mode.load(Ordering::Acquire) {
+                    CLIENT_MODE_RAW => match reader.read(&mut raw_buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if bridge
+                                .send(TcpEvent::Raw {
+                                    client_addr,
+                                    server_addr,
+                                    transport,
+                                    payload: raw_buf[..n].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    },
+                    _ => {
+                        let mut len_buf = [0u8; 2];
+                        if read_exact_or_eof(&mut reader, &mut len_buf).is_err() {
+                            break;
+                        }
+                        let len = u16::from_be_bytes(len_buf) as usize;
+                        let mut payload = vec![0u8; len];
+                        if reader.read_exact(&mut payload).is_err() {
+                            break;
+                        }
+                        let is_bind = payload.len() >= 2
+                            && u16::from_be_bytes([payload[0], payload[1]]) == 0x000B;
+                        if bridge
+                            .send(TcpEvent::Frame {
+                                client_addr,
+                                server_addr,
+                                transport,
+                                payload,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if is_bind {
+                            // Wait for the engine's SetRaw/BindRejected verdict.
+                            // The channel is disconnected when the engine drops
+                            // the connection, in which case we stop.
+                            let Ok(next) = mode_rx.recv() else { break };
+                            mode.store(next, Ordering::Release);
+                        }
+                    }
                 }
             }
             let _ = bridge.send(TcpEvent::Closed {
@@ -185,20 +265,32 @@ pub fn spawn_tls_listener(
                 let Ok(mut tls) = acceptor.accept(stream).await else {
                     return;
                 };
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClientWriterCmd>();
 
                 // Register the connection with the engine. The sink side is a
-                // std sender whose payloads are forwarded into this task.
-                let (std_tx, std_rx) = mpsc::channel::<Vec<u8>>();
+                // std sender whose commands are forwarded into this task.
+                let (std_tx, std_rx) = mpsc::channel::<ClientWriterCmd>();
+                let mode = Arc::new(AtomicU8::new(CLIENT_MODE_FRAMED));
+                let (std_mode_tx, std_mode_rx) = mpsc::channel::<u8>();
+                let (mode_async_tx, mut mode_tx_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
                 let _ = bridge.send(TcpEvent::Connected {
                     client_addr: peer,
                     server_addr,
                     transport: ClientTransport::Tls,
                     sink: std_tx,
+                    mode: Arc::clone(&mode),
+                    mode_tx: std_mode_tx,
                 });
                 tokio::task::spawn_blocking(move || {
-                    while let Ok(payload) = std_rx.recv() {
-                        if tx.send(payload).is_err() {
+                    while let Ok(cmd) = std_rx.recv() {
+                        if tx.send(cmd).is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::task::spawn_blocking(move || {
+                    while let Ok(next) = std_mode_rx.recv() {
+                        if mode_async_tx.send(next).is_err() {
                             break;
                         }
                     }
@@ -207,35 +299,74 @@ pub fn spawn_tls_listener(
                 let mut read_buf = [0u8; 65_536];
                 let mut frame_buf: Vec<u8> = Vec::new();
                 let mut write_buf: Vec<u8> = Vec::new();
+                // After delivering a ConnectionBind frame, suspend frame
+                // parsing until the engine sends its verdict on mode_tx_rx.
+                let mut awaiting_bind_verdict = false;
                 loop {
                     tokio::select! {
-                        maybe = rx.recv() => {
-                            let Some(payload) = maybe else { break };
-                            if payload.len() > u16::MAX as usize { break; }
-                            write_buf.clear();
-                            write_buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-                            write_buf.extend_from_slice(&payload);
+                        maybe = rx.recv(), if !awaiting_bind_verdict => {
+                            let Some(cmd) = maybe else { break };
                             use tokio::io::AsyncWriteExt;
-                            if tls.write_all(&write_buf).await.is_err() || tls.flush().await.is_err() {
-                                break;
+                            match cmd {
+                                ClientWriterCmd::Frame(payload) => {
+                                    if payload.len() > u16::MAX as usize { break; }
+                                    write_buf.clear();
+                                    write_buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                                    write_buf.extend_from_slice(&payload);
+                                    if tls.write_all(&write_buf).await.is_err() || tls.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                ClientWriterCmd::Raw(payload) => {
+                                    if tls.write_all(&payload).await.is_err() || tls.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                ClientWriterCmd::SetRaw => {
+                                    mode.store(CLIENT_MODE_RAW, Ordering::Release);
+                                }
+                                ClientWriterCmd::BindRejected => {
+                                    mode.store(CLIENT_MODE_FRAMED, Ordering::Release);
+                                }
+                                ClientWriterCmd::Close => break,
                             }
+                        }
+                        maybe = mode_tx_rx.recv(), if awaiting_bind_verdict => {
+                            let Some(next) = maybe else { break };
+                            mode.store(next, Ordering::Release);
+                            awaiting_bind_verdict = false;
                         }
                         read = {
                             use tokio::io::AsyncReadExt;
                             tls.read(&mut read_buf)
-                        } => {
+                        }, if !awaiting_bind_verdict => {
                             let n = match read {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => n,
                             };
+                            if mode.load(Ordering::Acquire) == CLIENT_MODE_RAW {
+                                let event = TcpEvent::Raw {
+                                    client_addr: peer,
+                                    server_addr,
+                                    transport: ClientTransport::Tls,
+                                    payload: read_buf[..n].to_vec(),
+                                };
+                                let bridge = bridge.clone();
+                                let _ = tokio::task::spawn_blocking(move || bridge.send(event)).await;
+                                continue;
+                            }
                             frame_buf.extend_from_slice(&read_buf[..n]);
-                            // Consume all complete frames in the buffer.
+                            // Consume complete frames. Stop immediately after
+                            // a ConnectionBind frame and wait for the verdict;
+                            // any following bytes stay buffered untouched.
                             let mut consumed = 0;
                             while frame_buf.len() - consumed >= 2 {
                                 let len = u16::from_be_bytes([frame_buf[consumed], frame_buf[consumed + 1]]) as usize;
                                 if frame_buf.len() - consumed < 2 + len { break; }
                                 let payload = frame_buf[consumed + 2..consumed + 2 + len].to_vec();
                                 consumed += 2 + len;
+                                let is_bind = payload.len() >= 2
+                                    && u16::from_be_bytes([payload[0], payload[1]]) == 0x000B;
                                 let bridge = bridge.clone();
                                 let event = TcpEvent::Frame {
                                     client_addr: peer,
@@ -244,6 +375,10 @@ pub fn spawn_tls_listener(
                                     payload,
                                 };
                                 let _ = tokio::task::spawn_blocking(move || bridge.send(event)).await;
+                                if is_bind {
+                                    awaiting_bind_verdict = true;
+                                    break;
+                                }
                             }
                             if consumed > 0 { frame_buf.drain(..consumed); }
                         }

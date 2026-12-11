@@ -672,7 +672,7 @@ pub enum Attribute {
     /// REQUESTED-ADDRESS-FAMILY.
     RequestedAddressFamily(AddressFamily),
     /// REQUESTED-TRANSPORT, e.g. "UDP".
-    RequestedTransport(String),
+    RequestedTransport(u8),
     /// RESERVATION-TOKEN, opaque.
     ReservationToken(Vec<u8>),
     /// EVEN-PORT, opaque.
@@ -918,10 +918,12 @@ pub fn parse_attribute_value(
                 .ok_or_else(|| err(ErrorKind::UnsupportedAddressFamily))
         }
         AttrCode::RequestedTransport => {
-            let s = utf8_attr(code, buf)?;
-            // The registered transports are UDP, TCP and SCTP; anything else is
-            // a comprehension failure but not a wire error, so it is preserved.
-            Ok(Attribute::RequestedTransport(s))
+            // RFC 8656 §14.7: 4 octets = protocol number followed by three
+            // reserved octets (MUST be zero on write, ignored on read).
+            if buf.len() != 4 {
+                return Err(err(ErrorKind::MalformedAttribute));
+            }
+            Ok(Attribute::RequestedTransport(buf[0]))
         }
         AttrCode::AlternateServer => read_alternate_server(buf).map(Attribute::AlternateServer),
         AttrCode::OtherAddress => {
@@ -1018,8 +1020,17 @@ pub fn write_attribute_value(
         | Attribute::ThirdPartyAuthorization(s)
         | Attribute::ExtendedCandidate(s)
         | Attribute::ExtendedCandidateUfrag(s)
-        | Attribute::RequestedTransport(s)
         | Attribute::PasswordAlgorithm(s) => write_str(out, s),
+        Attribute::RequestedTransport(proto) => {
+            if out.len() < 4 {
+                return Err(Error::new(ErrorKind::ValueTooLong));
+            }
+            out[0] = *proto;
+            out[1] = 0;
+            out[2] = 0;
+            out[3] = 0;
+            Ok(4)
+        }
         Attribute::ErrorCode(e) => e.write_value(out),
         Attribute::AddressErrorCode(e) => e.write_value(out),
         Attribute::UnknownAttributes(list) => {
@@ -1297,7 +1308,6 @@ mod tests {
             AttributeKind::Known(AttrCode::ThirdPartyAuthorization),
             AttributeKind::Known(AttrCode::ExtendedCandidate),
             AttributeKind::Known(AttrCode::ExtendedCandidateUfrag),
-            AttributeKind::Known(AttrCode::RequestedTransport),
             AttributeKind::Known(AttrCode::PasswordAlgorithm),
             AttributeKind::Known(AttrCode::PasswordAlgorithms),
         ] {
@@ -1308,6 +1318,37 @@ mod tests {
                 kind.as_u16()
             );
         }
+    }
+
+    #[test]
+    fn requested_transport_is_binary_protocol_number() {
+        let raw = [17u8, 0, 0, 0];
+        assert_eq!(
+            parse_attribute_value(
+                AttributeKind::Known(AttrCode::RequestedTransport),
+                &raw,
+                &TXID
+            )
+            .unwrap(),
+            Attribute::RequestedTransport(17)
+        );
+        // Wrong length is malformed, not a UTF-8 error.
+        assert_eq!(
+            parse_attribute_value(
+                AttributeKind::Known(AttrCode::RequestedTransport),
+                &[17, 0, 0],
+                &TXID
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::MalformedAttribute
+        );
+        let mut out = [0u8; 4];
+        assert_eq!(
+            write_attribute_value(&Attribute::RequestedTransport(6), &TXID, &mut out).unwrap(),
+            4
+        );
+        assert_eq!(out, [6, 0, 0, 0]);
     }
 
     #[test]
@@ -1803,7 +1844,7 @@ mod tests {
             (Attribute::ChannelNumber(0x4000), 0x000c),
             (Attribute::Data(vec![0]), 0x0013),
             (Attribute::RequestedAddressFamily(AddressFamily::Ipv4), 0x0017),
-            (Attribute::RequestedTransport("UDP".to_string()), 0x0019),
+            (Attribute::RequestedTransport(17), 0x0019),
             (Attribute::AlternateServer(MappedAddress::from_ipv4(1, 2, 3, 4, 5)), 0x8023),
             (Attribute::OtherAddress(MappedAddress::from_ipv4(1, 2, 3, 4, 5)), 0x802c),
             (Attribute::ReservationToken(vec![1]), 0x0022),

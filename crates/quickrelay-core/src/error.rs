@@ -18,8 +18,12 @@ pub enum TurnError {
     AddressFamilyNotSupported,
     /// 441 Wrong Credentials (username does not match allocation owner).
     WrongCredentials,
-    /// 442 Unsupported Transport Protocol (only UDP=17 is supported for relay).
+    /// 442 Unsupported Transport Protocol (UDP=17 and TCP=6 are supported).
     UnsupportedTransport,
+    /// 447 Connection Timeout or Failure (RFC 6062 peer TCP connect failed).
+    ConnectionFailure,
+    /// 448 Connection Already Exists (RFC 6062 §5.2).
+    ConnectionAlreadyExists,
     /// 486 Allocation Quota Reached (per-user quota exceeded).
     AllocationQuotaReached,
     /// 508 Insufficient Capacity (max_alloc reached or relay port pool exhausted).
@@ -38,6 +42,8 @@ impl TurnError {
             TurnError::AddressFamilyNotSupported => 440,
             TurnError::WrongCredentials => 441,
             TurnError::UnsupportedTransport => 442,
+            TurnError::ConnectionFailure => 447,
+            TurnError::ConnectionAlreadyExists => 448,
             TurnError::AllocationQuotaReached => 486,
             TurnError::InsufficientCapacity(_) => 508,
             TurnError::RateLimited => 429,
@@ -53,6 +59,8 @@ impl TurnError {
             TurnError::AddressFamilyNotSupported => "Address Family Not Supported",
             TurnError::WrongCredentials => "Wrong Credentials",
             TurnError::UnsupportedTransport => "Unsupported Transport Protocol",
+            TurnError::ConnectionFailure => "Connection Timeout or Failure",
+            TurnError::ConnectionAlreadyExists => "Connection Already Exists",
             TurnError::AllocationQuotaReached => "Allocation Quota Reached",
             TurnError::InsufficientCapacity(_) => "Insufficient Capacity",
             TurnError::RateLimited => "Rate Limited",
