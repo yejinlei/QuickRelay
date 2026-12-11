@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuickRelay 4+1 架构视图</title>
+<style>
+  :root {
+    --bg: #070d1a;
+    --surface: #0f172a;
+    --card: #162033;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #34d399;
+    --warn: #fbbf24;
+    --border: #1e293b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  body { background: var(--bg); color: var(--text); line-height: 1.75; }
+  nav {
+    display: flex; justify-content: space-between; align-items: center;
+    max-width: 1240px; margin: 0 auto; padding: 20px 24px;
+    border-bottom: 1px solid var(--border); flex-wrap: wrap; gap: 12px;
+  }
+  nav a { color: var(--muted); text-decoration: none; margin-left: 18px; font-size: 14px; }
+  nav a:hover, nav a.active { color: var(--accent); font-weight: 600; }
+  .layout {
+    max-width: 1240px; margin: 0 auto; padding: 32px 24px 90px;
+    display: grid; grid-template-columns: 270px 1fr; gap: 36px; align-items: start;
+  }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } .toc { position: static !important; } }
+  .toc {
+    position: sticky; top: 20px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+    font-size: 13px; max-height: calc(100vh - 40px); overflow-y: auto;
+  }
+  .toc h4 { color: var(--accent); margin-bottom: 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; }
+  .toc a { display: block; color: var(--muted); text-decoration: none; padding: 4px 0; transition: color .15s; }
+  .toc a:hover { color: var(--text); }
+  main { min-width: 0; }
+  h1 { font-size: 30px; margin-bottom: 10px; line-height: 1.3; }
+  .lead { color: var(--muted); margin-bottom: 28px; font-size: 16px; }
+  h2 {
+    font-size: 22px; color: var(--accent); margin: 46px 0 6px;
+    padding-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 17px; color: var(--accent2); margin: 24px 0 10px; }
+  p, li { color: #cbd5e1; margin-bottom: 10px; font-size: 14.5px; }
+  ul, ol { padding-left: 22px; margin-bottom: 14px; }
+  .view {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 24px; margin: 26px 0; overflow-x: auto;
+  }
+  .view h3 { margin-top: 0; }
+  .view-meta { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+  .view-meta code { color: var(--accent); }
+  .mermaid { text-align: center; margin: 8px 0 14px; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0 24px; font-size: 13.5px; }
+  th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; vertical-align: top; }
+  th { background: var(--card); color: var(--accent); font-weight: 600; white-space: nowrap; }
+  tr:nth-child(even) td { background: rgba(15, 23, 42, 0.45); }
+  .callout {
+    background: rgba(56, 189, 248, 0.08); border-left: 4px solid var(--accent);
+    border-radius: 8px; padding: 14px 16px; margin: 16px 0; font-size: 14px;
+  }
+  .warn {
+    background: rgba(251, 191, 36, 0.08); border-left: 4px solid var(--warn);
+    border-radius: 8px; padding: 14px 16px; margin: 16px 0; font-size: 14px;
+  }
+  code { background: #1e293b; padding: 2px 6px; border-radius: 4px; font-size: 12.5px; color: #f8fafc; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0 18px; font-size: 13px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
+  <div>
+    <a href="index.html">主页</a>
+    <a href="demo.html">测试 Demo</a>
+    <a href="wireguard.html">WireGuard 穿透</a>
+    <a href="user-manual.html">用户手册</a>
+    <a href="architecture-manual.html">架构手册</a>
+    <a class="active" href="architecture-views.html">4+1 视图</a>
+  </div>
+</nav>
+
+<div class="layout">
+  <aside class="toc">
+    <h4>4+1 视图目录</h4>
+    <a href="#sec-logical">1. 逻辑视图（组件）</a>
+    <a href="#sec-development">2. 开发视图（crate 拓扑）</a>
+    <a href="#sec-process">3. 进程视图（线程模型）</a>
+    <a href="#sec-physical">4. 物理视图（部署拓扑）</a>
+    <a href="#sec-scenario">5. 场景视图（用例时序）</a>
+  </aside>
+
+  <main>
+    <h1>QuickRelay 4+1 架构视图</h1>
+    <p class="lead">基于 Kruchten 4+1 视图模型重绘，全部图以当前源码为权威（<code>crates/quickrelay-*</code>），并标注标准（RFC 编号）与实现细节。本文件由绘图技能生成，各视图独立可缩放。</p>
+
+    <div class="warn">
+      <strong>修正说明：</strong>本视图集按 <code>crates/quickrelay-protocol/src/message_type.rs</code>、<code>attribute.rs</code>、<code>crates/quickrelay-core/src/error.rs</code> 等源码权威重新绘制，纠正了 <code>docs/architecture/protocol-matrix.md</code> 中曾把 STUN message type / attribute 码点误写为 0x80xx、把 TURN 错误码误用 RFC 6051 编号等系统性错误。详见各视图内的「标准依据」注释。
+    </div>
+
+    <!-- ==================== 1. 逻辑视图 ==================== -->
+    <h2 id="sec-logical">1. 逻辑视图（Component / 组件视图）</h2>
+    <p>逻辑视图描述系统的功能单元及其职责。QuickRelay 划分为 <strong>传输层</strong>（无协议语义）、<strong>协议编解码</strong>（纯无 I/O）、<strong>Binding 语义</strong>（纯状态）、<strong>分配状态机</strong>（无锁分片）、<strong>认证</strong>、<strong>配置</strong>、<strong>指标控制面</strong> 与 <strong>装配层</strong> 八个组件。</p>
+
+    <div class="view">
+      <h3>组件依赖图</h3>
+      <div class="view-meta">数据面热路径：Worker → TurnEngine → AllocShard（无锁，每线程独占）；控制面：axum Router → RuntimeConfigStore / MetricsRegistry（独立 tokio 运行时）。</div>
+      <div class="mermaid">
+        flowchart LR
+          subgraph DP["数据面 · std::thread + mio::Poll"]
+            W["Worker<br/>mio::Poll 循环<br/>SO_REUSEPORT"]
+            TE["TurnEngine<br/>TURN 状态机"]
+            AS["AllocShard<br/>无锁分片"]
+            PP["PortPool<br/>闭区间 O1 互斥池"]
+            TB["TokenBucket<br/>限速"]
+            HEAP["MinHeap<br/>懒删除过期"]
+            POOL["IdleRelays<br/>复用池 ≤512"]
+          end
+          subgraph CP["控制面 · tokio + axum"]
+            R["axum Router<br/>metrics 与 healthz 与 readyz<br/>api v1 配置 acl drain perf"]
+            RC["RuntimeConfigStore<br/>热更新回滚"]
+            MR["MetricsRegistry<br/>原子快照"]
+          end
+          subgraph PL["纯逻辑 · 无 I/O"]
+            CODEC["quickrelay-protocol<br/>STUN/TURN 编解码"]
+            BIND["quickrelay-binding<br/>CHANGE-REQUEST 与 ICE 角色冲突"]
+            AUTH["quickrelay-auth<br/>nonce 管理 与 HMAC 校验"]
+            CFG["quickrelay-config<br/>TOML 解析 与 校验"]
+          end
+          W --> TE
+          TE --> AS
+          AS --> PP
+          AS --> TB
+          AS --> HEAP
+          TE --> POOL
+          TE --> CODEC
+          TE --> BIND
+          TE --> AUTH
+          AS --> AUTH
+          R --> RC
+          R --> MR
+          MR --> TE
+          RC --> CFG
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:#38bdf8"></i>数据面热路径</span>
+        <span><i class="dot" style="background:#34d399"></i>控制面</span>
+        <span><i class="dot" style="background:#fbbf24"></i>纯逻辑（无 I/O）</span>
+      </div>
+    </div>
+
+    <div class="view">
+      <h3>关键组件职责与实现细节</h3>
+      <table>
+        <thead><tr><th>组件</th><th>源码</th><th>核心职责</th><th>实现细节（权威）</th></tr></thead>
+        <tbody>
+          <tr><td>Worker</td><td><code>quickrelay-transport/worker.rs</code></td><td>每核心一个 <code>mio::Poll</code> 事件循环；UDP 收发 + TCP 控制连接</td><td>单次读入栈帧 <code>MAX_UDP_DATAGRAM</code>；<code>EVENT_CAPACITY=256</code>；<code>UDP_DRAIN_BATCH=128</code>、<code>ACCEPT_BATCH=128</code>、<code>DECODE_BATCH=64</code>；回包经 <code>clone_udp()</code> 复制 fd，消除 Linux SO_REUSEPORT 抢包</td></tr>
+          <tr><td>TurnEngine</td><td><code>quickrelay-server/turn_engine.rs</code></td><td>TURN 状态机入口：Allocate / CreatePermission / ChannelBind / Refresh / Send 指示 / ChannelData</td><td>持有 <code>idle_relays: HashMap&lt;SocketAddr,(Token,UdpSocket)&gt;</code>，复用上限 <code>512</code></td></tr>
+          <tr><td>AllocShard</td><td><code>quickrelay-core/shard.rs</code></td><td>每 worker 独占的分配分片，无全局锁</td><td>常量权威：<code>DEFAULT_LIFETIME_SECS=600</code>、<code>MAX_LIFETIME_SECS=3600</code>、<code>PERMISSION_LIFETIME_SECS=300</code>、<code>CHANNEL_LIFETIME_SECS=600</code>、<code>TRANSPORT_UDP=17</code></td></tr>
+          <tr><td>PortPool</td><td><code>quickrelay-core/port_pool.rs</code></td><td>闭区间 <code>VecDeque&lt;u16&gt;</code> O(1) 分配/归还</td><td>跨实例端口段互斥自检（<code>ranges_overlap</code>）</td></tr>
+          <tr><td>TokenBucket</td><td><code>quickrelay-core/rate_limit.rs</code></td><td>秒级令牌桶</td><td><code>burst = 2 × bps</code>；<code>bps == 0</code> 表示无限速</td></tr>
+          <tr><td>NonceManager</td><td><code>quickrelay-auth/nonce.rs</code></td><td>HMAC-SHA256 nonce，防重放</td><td><code>DEFAULT_NONCE_TTL_SECS=600</code>；重放表容量 <code>65_536</code>；59 字节 ASCII；5s 时钟偏移容差；<code>instance_id + salt</code> 跨实例拒绝</td></tr>
+          <tr><td>RuntimeConfigStore</td><td><code>quickrelay-config/lib.rs</code></td><td>运行期内存热更新，不落盘</td><td>支持单键回滚；凭证回滚返回 <code>409</code></td></tr>
+          <tr><td>BindingHandler</td><td><code>quickrelay-server/binding_chain.rs</code></td><td>Binding 语义链</td><td>CHANGE-REQUEST 解析、ICE 角色冲突、错误码决策</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ==================== 2. 开发视图 ==================== -->
+    <h2 id="sec-development">2. 开发视图（Development / 模块与依赖拓扑）</h2>
+    <p>开发视图以 crate 为单元展示依赖隔离边界。核心约束：<code>quickrelay-binding</code> <strong>零依赖</strong>（不依赖 protocol、不碰 socket）；<code>quickrelay-protocol</code> 无 I/O 无 tokio；<code>quickrelay-transport</code> 只依赖 protocol（不依赖 binding）；<code>quickrelay-server</code> 为唯一装配层，依赖其余 7 个 crate。</p>
+
+    <div class="view">
+      <h3>crate 依赖拓扑（8-Crate Workspace）</h3>
+      <div class="view-meta">箭头 = 依赖方向；实线 = 编译期依赖，虚线 = 仅 dev-dependency。</div>
+      <div class="mermaid">
+        flowchart TD
+          subgraph Leaf[叶子层 · 无跨 crate 依赖]
+            P[quickrelay-protocol<br/>RFC 5389/8489/8656<br/>编解码 · 零 I/O 无 tokio]
+            B[quickrelay-binding<br/>STUN Binding 语义<br/>零依赖 · 无 socket]
+          end
+          subgraph Mid[中间层]
+            T[quickrelay-transport<br/>mio Worker · UDP/TCP<br/>仅依赖 protocol]
+            A[quickrelay-auth<br/>HMAC · nonce<br/>依赖 protocol]
+            C[quickrelay-core<br/>AllocShard · PortPool<br/>依赖 protocol + auth]
+          end
+          subgraph Mid2[配置层]
+            CFG[quickrelay-config<br/>TOML 解析 + 校验<br/>依赖 core]
+          end
+          subgraph CP[控制面层]
+            M[quickrelay-metrics<br/>axum Router + REST<br/>依赖 auth + config]
+          end
+          subgraph Top[装配层]
+            S[quickrelay-server<br/>TurnEngine · TLS · 二进制<br/>依赖全部 7 个 crate]
+          end
+          T -->|dev-only| P
+          C --> P
+          C --> A
+          A --> P
+          CFG --> C
+          M --> A
+          M --> CFG
+          S --> P
+          S --> B
+          S --> T
+          S --> A
+          S --> C
+          S --> CFG
+          S --> M
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:#38bdf8"></i>叶子（无跨 crate 依赖）</span>
+        <span><i class="dot" style="background:#34d399"></i>中间层</span>
+        <span><i class="dot" style="background:#fbbf24"></i>配置层</span>
+        <span><i class="dot" style="background:#f472b6"></i>控制面层</span>
+        <span><i class="dot" style="background:#a78bfa"></i>装配层</span>
+      </div>
+    </div>
+
+    <div class="view">
+      <h3>依赖边界硬约束（源码注释权威）</h3>
+      <table>
+        <thead><tr><th>Crate</th><th>约束</th><th>源码出处</th></tr></thead>
+        <tbody>
+          <tr><td><code>quickrelay-binding</code></td><td>零依赖；不依赖 protocol（输入为纯值类型，由 server 做双向映射）；不碰任何 socket</td><td><code>binding/Cargo.toml</code> 头注释</td></tr>
+          <tr><td><code>quickrelay-protocol</code></td><td>无 I/O、无线程、读路径无分配、无 tokio/mio/socket2/log；加依赖需架构审批</td><td><code>protocol/Cargo.toml</code> 注释</td></tr>
+          <tr><td><code>quickrelay-transport</code></td><td>仅依赖 socket2/mio/bytes + protocol（dev）；不依赖 binding</td><td><code>transport/Cargo.toml</code> 注释</td></tr>
+          <tr><td><code>quickrelay-server</code></td><td>唯一装配层；protocol 只读（不 re-export、不 fork）</td><td><code>server/Cargo.toml</code> 注释</td></tr>
+          <tr><td><code>quickrelay-core</code></td><td>依赖 protocol + auth（用于 nonce 语义）</td><td><code>core/Cargo.toml</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ==================== 3. 进程视图 ==================== -->
+    <h2 id="sec-process">3. 进程视图（Process / 线程与并发模型）</h2>
+    <p>单进程双区：<strong>数据面</strong>用纯同步 OS 线程 + <code>mio::Poll</code>，每线程无锁；<strong>控制面</strong>运行在独立 <code>tokio</code> 多线程运行时（<code>worker_threads(2)</code>）+ <code>axum</code>。两者仅经原子指标与轻量快照交互。</p>
+
+    <div class="view">
+      <h3>线程模型（进程视图）</h3>
+      <div class="view-meta">数据面线程 <code>quickrelay-turn-0</code>（配置模式）或 <code>quickrelay-worker-N</code>（CLI 模式）；控制面 <code>tokio::runtime::Builder::new_multi_thread().worker_threads(2)</code>。</div>
+      <div class="mermaid">
+        flowchart TB
+          subgraph Proc["进程 · quickrelay"]
+            subgraph DP["数据面 · 同步 OS 线程"]
+              T0["quickrelay-turn-0<br/>TurnEngine::run"]
+              T1["quickrelay-worker-1<br/>mio::Poll"]
+              TN["quickrelay-worker-N<br/>mio::Poll"]
+            end
+            subgraph CP["控制面 · tokio multi_thread 双 worker"]
+              RT["axum::serve<br/>metrics 与 healthz 与 readyz<br/>api v1"]
+              TLS["TURN TCP/TLS listener<br/>tokio::spawn"]
+            end
+            subgraph Main["主线程 · main"]
+              LATCH["ShutdownLatch<br/>Condvar + Mutex"]
+              STDIN["stdin 控制通道"]
+            end
+          end
+          Main -->|wake| DP
+          CP -->|draining 原子位| DP
+          Main -->|stop| CP
+          STDIN --> LATCH
+      </div>
+    </div>
+
+    <div class="view">
+      <h3>双区隔离原理</h3>
+      <table>
+        <thead><tr><th>维度</th><th>数据面</th><th>控制面</th></tr></thead>
+        <tbody>
+          <tr><td>调度</td><td><code>std::thread</code> + <code>mio::Poll</code>（同步，无 async）</td><td><code>tokio::runtime</code> + <code>axum</code>（异步）</td></tr>
+          <tr><td>锁</td><td>每线程独占 <code>AllocShard</code>，全程无锁</td><td><code>RuntimeConfigStore</code> 内部状态，<code>MetricsRegistry</code> 原子快照</td></tr>
+          <tr><td>交互</td><td>—</td><td>读原子指标 + 轻量快照，<code>draining</code> 原子位</td></tr>
+          <tr><td>抖动</td><td>媒体转发延迟不受控制面高并发影响</td><td>控制面查询/压测不阻塞数据面</td></tr>
+          <tr><td>关闭</td><td>主线程 <code>ShutdownLatch</code>（Condvar）唤醒，优雅退出</td><td><code>ctrl_c</code> 后 <code>draining=true</code>、<code>/readyz→503</code>、<code>300 Try Alternate</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ==================== 4. 物理视图 ==================== -->
+    <h2 id="sec-physical">4. 物理视图（Physical / 部署拓扑）</h2>
+    <p>物理视图展示多实例 Share-Nothing 横向扩展拓扑：每实例独立 <code>instance_id</code>、互斥中继端口段、独立 nonce 盐值，无跨节点状态共享。</p>
+
+    <div class="view">
+      <h3>部署拓扑（多实例 + 负载均衡）</h3>
+      <div class="view-meta">客户端 → 全局 LB（<code>3478/5349 UDP+TCP</code>）→ N× QuickRelay 实例；每实例 <code>min_port..=max_port</code> 互斥。</div>
+      <div class="mermaid">
+        flowchart LR
+          subgraph Client["客户端"]
+            WEB["WebRTC 浏览器<br/>ICE Agent"]
+            WG["WireGuard 节点<br/>wg-turn-proxy"]
+          end
+          subgraph LB["负载均衡层"]
+            LBUDP["UDP 3478<br/>SO_REUSEPORT"]
+            LBTLS["TLS 5349"]
+          end
+          subgraph Inst["QuickRelay 集群 · Share-Nothing"]
+            I1["实例 1<br/>instance_id=qr-1<br/>端口 49152-50000"]
+            I2["实例 2<br/>instance_id=qr-2<br/>端口 50001-51000"]
+            IN["实例 N<br/>instance_id=qr-N<br/>端口 51001-65535"]
+          end
+          subgraph Ops["运维"]
+            PROM["Prometheus<br/>metrics 与 healthz 与 readyz"]
+            ADM["admin 控制台"]
+          end
+          WEB --> LBUDP
+          WG --> LBUDP
+          LBUDP --> I1
+          LBUDP --> I2
+          LBUDP --> IN
+          LBTLS --> I1
+          LBTLS --> I2
+          LBTLS --> IN
+          I1 -->|300 Try Alternate| I2
+          I1 --> PROM
+          I2 --> PROM
+          IN --> PROM
+          ADM -->|/api/v1/drain| I1
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:#38bdf8"></i>数据面（UDP/TCP 3478）</span>
+        <span><i class="dot" style="background:#34d399"></i>控制面（HTTP）</span>
+        <span><i class="dot" style="background:#fbbf24"></i>重定向</span>
+      </div>
+    </div>
+
+    <div class="view">
+      <h3>物理部署关键点</h3>
+      <table>
+        <thead><tr><th>项</th><th>实现</th><th>权威依据</th></tr></thead>
+        <tbody>
+          <tr><td>监听端口</td><td>STUN/TURN UDP+TCP <code>3478</code>；TURNS <code>5349</code>；回环控制面 <code>127.0.0.1:8081</code>（REST）；<code>127.0.0.1:9090</code>（metrics）</td><td><code>config/lib.rs</code> <code>default_*</code></td></tr>
+          <tr><td>端口互斥</td><td><code>peer_relay_ranges</code> 同宿主机跨实例互斥，启动期 <code>ranges_overlap</code> 校验，重叠即拒绝启动</td><td><code>core/port_pool.rs</code></td></tr>
+          <tr><td>实例标识</td><td><code>server.instance_id</code>（如 <code>qr-1</code>）用于 Prometheus 标签 + nonce 命名空间隔离</td><td><code>config</code> / <code>nonce.rs</code></td></tr>
+          <tr><td>优雅下线</td><td><code>POST /api/v1/drain</code> → <code>/readyz→503</code>、新 Allocate 收 <code>300 Try Alternate</code>、存量通话不受影响</td><td><code>metrics/lib.rs</code> <code>post_drain</code></td></tr>
+          <tr><td>过载重定向</td><td><code>turn.alternate_server</code> 配置，<code>TurnError::TryAlternate</code> → <code>300</code></td><td><code>core/error.rs</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- ==================== 5. 场景视图 ==================== -->
+    <h2 id="sec-scenario">5. 场景视图（Scenario / 关键用例时序）</h2>
+    <p>场景视图以两个关键用例呈现：TURN Allocate 成功路径，以及 ChannelData 零分配转发路径。</p>
+
+    <div class="view">
+      <h3>用例 1：TURN Allocate（成功）</h3>
+      <div class="view-meta">客户端 → Worker → TurnEngine → AllocShard；<code>401 Unauthenticated</code> 首次挑战后带 <code>NONCE</code>/<code>MESSAGE-INTEGRITY</code> 重试；返回 <code>XOR-RELAYED-ADDRESS</code> + <code>LIFETIME=600</code>。</div>
+      <div class="mermaid">
+        sequenceDiagram
+          autonumber
+          participant C as Client (ICE)
+          participant W as Worker (mio)
+          participant TE as TurnEngine
+          participant AS as AllocShard
+          participant A as Auth (NonceManager)
+          C->>W: Allocate Request (no auth)
+          W->>TE: decode (STUN header + attrs)
+          TE->>AS: check 5-tuple
+          AS->>A: validate credentials
+          A-->>TE: 401 Unauthenticated + NONCE + REALM
+          TE-->>W: Allocate Error 401 (MESSAGE-INTEGRITY)
+          W-->>C: reply
+          C->>W: Allocate Request (USERNAME + NONCE + MI)
+          W->>TE: decode + verify MI
+          TE->>AS: allocate (PortPool::take O(1))
+          AS-->>TE: XOR-RELAYED-ADDRESS + LIFETIME=600
+          TE-->>W: Allocate Success (MI + FINGERPRINT)
+          W-->>C: reply
+      </div>
+    </div>
+
+    <div class="view">
+      <h3>用例 2：ChannelData 零分配转发（UDP）</h3>
+      <div class="view-meta">栈帧缓冲 <code>MAX_UDP_DATAGRAM</code>；<code>0x4000..=0x7FFF</code> 帧直接原地剥离/封装 4 字节 ChannelData 头，单包零 <code>Vec</code> 分配。</div>
+      <div class="mermaid">
+        sequenceDiagram
+          autonumber
+          participant P as Peer
+          participant R as Relay Socket
+          participant W as Worker
+          participant C as Client
+          P->>R: UDP datagram
+          R->>W: readable, mio event
+          W->>W: decode ChannelData 0x4000 to 0x7FFF
+          W->>W: strip 4-byte header, slice frame
+          W-->>C: ChannelData via clone_udp fd
+          C->>W: ChannelData, peer to client
+          W->>W: re-encapsulate 4-byte header
+          W-->>P: UDP datagram on relay socket
+      </div>
+    </div>
+
+  </main>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'dark',
+    themeVariables: {
+      darkMode: true,
+      background: '#0f172a',
+      primaryColor: '#162033',
+      primaryTextColor: '#e2e8f0',
+      primaryBorderColor: '#1e293b',
+      lineColor: '#38bdf8',
+      secondaryColor: '#162033',
+      tertiaryColor: '#162033',
+      fontSize: '13px'
+    },
+    flowchart: { curve: 'basis', htmlLabels: true, padding: 12 },
+    sequence: { mirrorActors: false, actorMargin: 40, messageMargin: 30 }
+  });
+</script>
+</body>
+</html>

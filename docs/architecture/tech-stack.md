@@ -12,17 +12,19 @@
 
 ### 1.1 结论
 
-**结论：STUN/TURN 协议栈全部自研，仅以 RFC（5389 / 8489 / 6051 / 6062 / 7635 / 8326 / 8445）为行为定义来源；不引入任何 TURN 引擎 crate，也不引入 sippusher/turn。**
+**结论：STUN/TURN 协议栈全部自研，仅以 RFC（5389 / 8489 / 8656 / 6062 / 7635 / 8326 / 8445 / 6156）为行为定义来源；不引入任何 TURN 引擎 crate，也不引入 sippusher/turn。**
+
+> **RFC 校准（v3，修正）**：项目实现的实际行为来源对齐 **RFC 8489**（STUN 当前规范，取代 RFC 5389 的 5xx 部分）与 **RFC 8656**（TURN 当前规范，取代 RFC 6051）。RFC 6051 已被 RFC 8656 全文取代，本表不再引用 6051 编号；RFC 6062（TURN TCP）与 RFC 6156（双栈）作为 TURN 扩展保留。
 
 落到模块上：
 
 | 层次 | 决策 | 依据的 RFC |
 | --- | --- | --- |
-| 消息头 / attribute 编解码 | 自研（`quickrelay-protocol`），**零外部依赖**（仅 `bytes`） | RFC 5389 §6/§13/§20、RFC 6051 §13 |
-| Message Integrity / HMAC | 复用 rust-crypto 生态（`hmac` + `sha1` + `sha2`），语义自研 | RFC 5389 §11、RFC 6051 §12 |
-| TURN 会话状态机、allocation 表、转发路径 | **完全自研** | RFC 6051 §6、RFC 6062、RFC 7635 |
-| ChannelData 打包 | 自研 | RFC 6062 |
-| 认证（long-term / ephemeral / 静态分配 key、nonce 生命周期） | 自研 | RFC 6051 §12 |
+| 消息头 / attribute 编解码 | 自研（`quickrelay-protocol`），**零外部依赖**（仅 `bytes`） | RFC 8489 §6/§14/§18（attribute 表）、RFC 8656 §6 |
+| Message Integrity / HMAC | 复用 rust-crypto 生态（`hmac` + `sha1` + `sha2`），语义自研 | RFC 8489 §9（MI）/§11（MI-SHA256） |
+| TURN 会话状态机、allocation 表、转发路径 | **完全自研** | RFC 8656 §6–§12、RFC 6062、RFC 7635 |
+| ChannelData 打包 | 自研 | RFC 8656 §12.4 |
+| 认证（long-term / ephemeral / 静态分配 key、nonce 生命周期） | 自研 | RFC 8489 §9.2 / §15.7–15.9 |
 
 「引用 RFC」的含义：以规范文本为唯一行为来源，不复制 coturn 的 C 代码或任何脚本（与需求方已确认的 licensing 口径一致）。许可边界按**最严格解释**执行——不拷贝、不 vendor、只读取行为规格并转写；上游实际许可证的具体名称不作本文档的决策依据（见架构文档 §11.2 OQ-4）。
 
@@ -120,12 +122,12 @@
 
 | 项 | 结论 |
 | --- | --- |
-| STUN Message Integrity（RFC 5389 §11） | **HMAC-SHA1**（`hmac` + `sha1`）。SHA1 在此处仅用于 HMAC，不构成弱哈希风险（HMAC-SHA1 未被有效攻破）。 |
-| TURN long-term key（RFC 6051 §12.2.1） | **HMAC-SHA1(key = MD5(password))**。注意：key 派生本身用 MD5 是 RFC 强制要求，必须逐字节实现，不可替换成 SHA1。 |
+| STUN Message Integrity（RFC 8489 §9） | **HMAC-SHA1**（`hmac` + `sha1`）。SHA1 在此处仅用于 HMAC，不构成弱哈希风险（HMAC-SHA1 未被有效攻破）。 |
+| TURN long-term key（RFC 8489 §9.2） | **HMAC-SHA1(key = MD5(username:realm:password))**。注意：key 派生本身用 MD5 是 RFC 强制要求，必须逐字节实现，不可替换成 SHA1。 |
 | TURN ephemeral key | 进程内随机（`getrandom` + ChaCha12），随 nonce 绑定；重启即失效（与 coturn 一致）。 |
-| 静态分配 key（RFC 6051 §12.2.2） | `HMAC-SHA1(key = HMAC-SHA1(0x00, user@realm), static_secret)`，逐字节按 RFC。 |
-| SHA-256 扩展 | **提供并默认关闭**：`--hmac-sha256` 启用 `MESSAGE-INTEGRITY-256` 作为 Message Integrity 变体（RFC 5769 §3.14 引入，RFC 6051 未采纳）。**coturn 不实现 `MESSAGE-INTEGRITY-256`**（其 `--alt-hmac-sha1` 的含义是「用 HMAC-SHA1 派生 nonce」，与 Message Integrity 算法选择无关），因此本项是 QuickRelay 的**超集能力**，默认关闭以保证与 coturn 及主流客户端的兼容。RFC 7635/8326（TURN over TLS）场景下建议在双端都启用的部署中开启。 |
-| nonce 设计 | `base64(timestamp ‖ random) ‖ salt`；包含**时间戳 + 随机熵 + 服务端实例 salt**，用于重放检测与多实例部署；过期窗口 60 s（coturn `--min-nonce-age`/`--max-nonce-age` 对齐，默认 60）。 |
+| 静态分配 key（RFC 8489 §9.2 静态凭证） | `HMAC-SHA1(key = HMAC-SHA1(0x00, user@realm), static_secret)`，逐字节按 RFC。 |
+| SHA-256 扩展 | **提供并默认关闭**：`MESSAGE-INTEGRITY-SHA256`（码点 `0x001C`，RFC 8489 §11）作为 Message Integrity 变体（RFC 7635/8326 场景常用）。**coturn 不实现**，因此本项是 QuickRelay 的**超集能力**，默认关闭以保证与 coturn 及主流客户端的兼容；开启后需同时携带 `PASSWORD-ALGORITHM`/`USERHASH`（RFC 8489 §15.6/§15.7）。 |
+| nonce 设计 | `base64(timestamp ‖ random) ‖ salt`；包含**时间戳 + 随机熵 + 服务端实例 salt**，用于重放检测与多实例部署；TTL 600 s（`nonce.rs` `DEFAULT_NONCE_TTL_SECS`，权威）、重放表容量 65,536、时钟偏移容差 5 s。 |
 | 常量时间比较 | 所有 MAC / 凭证比较走 `constant_time_eq`（`hmac::Mac::verify` 已保证），自定义处用 `subtle` crate。 |
 | 随机数 | `getrandom`（OS CSPRNG）；nonce/transaction id 每包分配走 `ChaCha12`（per-worker 本地 key，避免 per-packet CSPRNG syscall 抖动）。 |
 
@@ -144,7 +146,7 @@
 - **配置文件**：**TOML**（`toml` 0.8 + `serde`），文件名 `config.toml`，`--config -` 读 stdin（对齐 coturn 语义）。选 TOML 而不是 INI：coturn 的 `turnserver.conf` 是「每行一个 flag」的伪 INI，键值语义不统一（大量布尔开关无值），迁到 TOML 后类型明确、可被 `serde` 强校验；INI 无法表达 `[relay]` 下的 range 列表与嵌套 TLS 配置。
 - **优先级**：`CLI > 环境变量 > 配置文件 > 内置默认`。冲突时以 CLI 为准，且在启动日志中打印「哪些值来自 CLI 覆盖了配置」，便于运维定位。
 - **启动即校验**：所有参数在 `Config::validate()` 一次性校验（端口越界、`--no-peer` 与 peer 相关项互斥、`relay-range` CIDR 合法性、证书是否存在/过期），校验失败直接 `process::exit(2)`，绝不降级运行。
-- **REST 动态变更**：需求方已确认必须支持，且**仅本次运行内生效，重启回落静态配置，不落外部数据库、不建持久化审计库**。设计为 `ConfigController`（详见架构文档 §9）。
+- **REST 动态变更**：需求方已确认必须支持，且**仅本次运行内生效，重启回落静态配置，不落外部数据库、不建持久化审计库**。设计为 `RuntimeConfigStore`（`crates/quickrelay-config/src/lib.rs`，架构文档 §9）。
   - **可临时变更 4 类**（架构文档 §9.2 逐项列全并标注生效粒度）：限速与容量（`max-bps` / `max-bw` / `min-timeout` / `max-timeout` / `max-alloc-lifetime`）、流开关（`no-peer` / `no-data` / `no-channel`）、认证（realm / 静态密钥 / ephemeral 开关 / 追加临时 `user:pass`）、可观测性（日志级别 / 指标开关）。
   - **回滚**：`DELETE /api/v1/config/{key}` 单键回滚到启动值；**凭证类键（`users` / `static-secret` / `realm`）返回 409**（架构文档 §9.4）。
   - **不可通过 REST 修改（必须重启）**：监听地址与端口、relay-range / relay-ip、证书路径、认证模式、REST 自身监听配置。理由沿用架构文档 §9.3：这些变更会破坏状态表不变式（如已分配的 relay 地址与新 range 冲突）。

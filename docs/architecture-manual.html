@@ -74,6 +74,7 @@
     <a href="wireguard.html">WireGuard 穿透</a>
     <a href="user-manual.html">用户手册</a>
     <a class="active" href="architecture-manual.html">架构手册</a>
+    <a href="architecture-views.html">4+1 视图</a>
   </div>
 </nav>
 
@@ -213,10 +214,10 @@
         <tr><td><code>auth.realm</code> / <code>auth_namespace</code></td><td><code>String</code> / <code>"quickrelay"</code> / <code>"default"</code></td><td>STUN/TURN 认证域与多实例密钥隔离命名空间（不可为空）。</td></tr>
         <tr><td><code>auth.static_auth_secret</code></td><td><code>Option&lt;String&gt;</code></td><td>WebRTC Ephemeral 临时凭证共享密钥（对应 coturn <code>static-auth-secret</code>），与 QuickMeet <code>ice_dispatch</code> 联动实现零数据库动态签发。</td></tr>
         <tr><td><code>auth.users</code></td><td><code>Vec&lt;String&gt;</code> / <code>[]</code></td><td>静态 <code>"username:password"</code> 账号列表（对应 coturn <code>user</code>）。</td></tr>
-        <tr><td><code>auth.nonce_ttl_secs</code></td><td><code>u64</code> / <code>3600</code></td><td>Nonce 有效时间（秒），过期返回 <code>438 Stale Nonce</code> 并刷新防重放。</td></tr>
+        <tr><td><code>auth.nonce_ttl_secs</code></td><td><code>u64</code> / <code>600</code></td><td>Nonce 有效时间（秒，<code>nonce.rs</code> <code>DEFAULT_NONCE_TTL_SECS</code>），过期返回 <code>438 Stale Nonce</code> 并刷新防重放。</td></tr>
         <tr><td><code>rest.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>false</code>) / <code>127.0.0.1:8081</code></td><td>控制面管理 REST API 与 <code>/admin</code> 控制台开关（默认仅监听本机回环）。</td></tr>
         <tr><td><code>rest.bearer_token</code> / <code>hmac_secret</code></td><td><code>Option&lt;String&gt;</code></td><td>控制面 Bearer Token 与 HMAC-SHA256 双鉴权密钥（<code>rest.enabled = true</code> 时至少配置其一，否则拒绝启动）。</td></tr>
-        <tr><td><code>rest.hmac_max_skew_secs</code></td><td><code>u64</code> / <code>300</code></td><td>HMAC 请求时间戳允许的最大时钟偏移秒数，防重放攻击。</td></tr>
+        <tr><td><code>rest.hmac_max_skew_secs</code></td><td><code>u64</code> / <code>30</code></td><td>HMAC 请求时间戳允许的最大时钟偏移秒数，防重放攻击。</td></tr>
         <tr><td><code>metrics.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>true</code>) / <code>127.0.0.1:9090</code></td><td>Prometheus <code>/metrics</code>、<code>/healthz</code>、<code>/readyz</code> 暴露地址。</td></tr>
       </tbody>
     </table>

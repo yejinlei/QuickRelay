@@ -23,18 +23,28 @@
 
 ## 1. 最终 crate 清单
 
+**当前实际 crate 拓扑（8 个 crate，Stage 3/4 已落地）**
+
 ```
 quickrelay/
 ├── Cargo.toml                  # workspace 根（含 [profile.release] lto="fat"）
 ├── .gitignore
 ├── crates/
-│   ├── quickrelay-protocol/    # ← 唯一编解码 crate（冻结）
+│   ├── quickrelay-protocol/    # ← 唯一编解码 crate（冻结，零 I/O / 无 tokio）
 │   ├── quickrelay-binding/     # ← Binding 语义判定 + ICE 校验（纯逻辑，无 I/O）
-│   ├── quickrelay-transport/   # ← UDP/TCP 收发、SO_REUSEPORT worker、framing、TLS 记录层
-│   └── quickrelay-server/      # ← 装配层：组合 protocol + binding + transport，最终二进制
+│   ├── quickrelay-transport/   # ← UDP/TCP 收发、SO_REUSEPORT worker、framing
+│   ├── quickrelay-core/        # ← AllocShard / PortPool / rate_limit / TimeWheel（依赖 protocol + auth）
+│   ├── quickrelay-auth/        # ← nonce 管理、凭证 provider（依赖 protocol）
+│   ├── quickrelay-config/      # ← TOML 解析与运行期热更新 store（依赖 core）
+│   ├── quickrelay-metrics/     # ← axum Router + REST 动态变更端点（依赖 auth + config）
+│   └── quickrelay-server/      # ← 装配层：依赖其余 7 个 crate，最终二进制
 ├── docs/
 └── config.example.toml
 ```
+
+> **注**：本单（YEJ-177）骨架期仅落 4 个 crate（protocol / binding / transport / server）。上表为当前 main 的实际状态——Stage 3/4 已按 section 2.5 的预留名字新建 `quickrelay-core` / `quickrelay-auth` / `quickrelay-metrics` / `quickrelay-config`。依赖边以 `crates/*/Cargo.toml` 为准，见 `docs/architecture-views.html` 的开发视图。
+>
+> **TLS 归属（已按实际代码修正）**：本单 section 2.3 与 1.1 原将 TLS 记录层（RFC 8326 / 7635）划给 `quickrelay-transport`，但当前实现中 `rustls` 记录层（`TlsReloader`、`TlsHandshake::advance` 驱动 `RUSTLS` feature）实际位于 **`quickrelay-server/src/tls.rs`**，`transport` 的 `Cargo.toml` 未声明 `rustls` 依赖（仅 `socket2`/`mio`/`bytes`）。此处已按实际归属修订：TLS 记录层归属 `quickrelay-server`。
 
 **`transport` 不依赖 `binding`，`binding` 不依赖 `transport`。** `server` 是唯一做双向装配的 crate（它同时实现两个 crate 暴露的 trait）。这是本契约最核心的一条，也是 141/142 不重复写代码的前提。
 
@@ -53,7 +63,7 @@ quickrelay/
 | 认证（nonce、long-term/ephemeral/static key、CredentialProvider） | **`quickrelay-auth`**（Stage 3 新建，`YEJ-146`）；key 派生原语已在 `protocol` 内 | Stage 3 |
 | 指标 + 健康检查 + REST 动态变更端点 | **`quickrelay-metrics`**（Stage 4 新建，`YEJ-149`/`147`） | Stage 4 |
 | CLI / 配置（clap + toml） | `quickrelay-server`（启动期装配） | Stage 4 |
-| TLS 记录层（RFC 7635 UDP-over-TLS、RFC 8326 TLS over TCP） | `quickrelay-transport` | Stage 4（148） |
+| TLS 记录层（RFC 7635 UDP-over-TLS、RFC 8326 TLS over TCP） | `quickrelay-server`（`src/tls.rs`，`rustls` 依赖） | Stage 4（148） |
 
 即：本轮骨架**只落 4 个 crate**。`quickrelay-core` / `quickrelay-auth` / `quickrelay-metrics` 是已锁定的**保留名字**，Stage 3/4 的新 issue 创建时不得改名、不得合并进现有 crate。
 
@@ -102,7 +112,7 @@ quickrelay/
 - **长度前缀 framing**（16 位大端，RFC 4571 / RFC 6062 共用）：解码半包/粘包、发送时写前缀。这是 ICE-TCP 与 TURN over TCP 的**唯一** framing 实现。
 - TCP listener、半开连接检测与超时回收。
 - 出站零拷贝 relay socket 池（含源端口 0 的多 socket 池策略，按 `architecture.md` section 4.3）。
-- TLS 记录层（Stage 4，RFC 8326 / 7635）。
+- ~~TLS 记录层（Stage 4，RFC 8326 / 7635）~~ —— 实际实现落在 `quickrelay-server/src/tls.rs`，`transport` 不持 `rustls` 依赖。
 
 **非职责（禁止放入）**
 - 不做协议判定：**不得依赖 `quickrelay-binding`**。收到一个 STUN 消息后，`transport` 只知道「这是个 datagram」，语义交给 `server` 通过 `BindingHandler` 拿。
@@ -111,7 +121,7 @@ quickrelay/
 - 不做认证（`quickrelay-auth`）。
 - 不做 CLI / 指标 / REST。
 
-**允许依赖**：`socket2`、`mio`、`bytes`、`log`（+ Stage 4 的 `rustls`；`io-uring` 仅在 `transport-uring` feature 下）。
+**允许依赖**：`socket2`、`mio`、`bytes`（+ `log` 可选；`io-uring` 仅在 `transport-uring` feature 下）。**不含 `rustls`**——TLS 记录层归属 `quickrelay-server`（`Cargo.toml` 实测：`transport` 仅 `socket2`/`mio`/`bytes`）。
 
 ### 2.4 `quickrelay-server`（未冻结，F2）
 

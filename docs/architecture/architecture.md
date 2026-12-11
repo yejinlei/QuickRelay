@@ -60,20 +60,21 @@ v2 修订内容（由 [YEJ-167] 交付，口径来源为需求方 2026-09-15 15:
   STUN/TURN 客户端 ─────┤  UDP listening socket  ┐  SO_REUSEPORT（内核按四元组分发）    │
   (WebRTC / ICE)       │  ┌─────────────────────┴───────────────────────┐            │
   TCP/TLS 客户端 ──────┤  │   Worker 0 (affinity core0)                │              │
-                        │  │   mio::Poll + EpollTransport (或 Iouring) │              │
+                        │  │   mio::Poll（同步事件循环，无 task）        │              │
                         │  │   ├── BindingHandler                     │              │
                         │  │   ├── TurnHandler ──► AllocShard[0] ────┐│              │
                         │  │   └── Forwarder ────► PeerShard[0]     ─┤│              │
                         │  └─────────────────────────────────────────┘│              │
                         │  ┌─────────────────────────────────────────┐│              │
-  ICE-TCP / TLS-over-   │  │   TCP Listener (tokio)                  ││              │
-  TLS 客户端 ───────────┤  │   ├── rustls acceptor (RFC 8326)       ││              │
+  ICE-TCP / TLS-over-   │  │   TCP Listener (tokio, 控制面运行时)      ││              │
+  TLS 客户端 ───────────┤  │   ├── rustls acceptor (RFC 8326, 记录层在 ││              │
+                        │  │   │   server/src/tls.rs)                ││              │
                         │  │   └── TcpTurnHandler ──► 同 AllocShard ││              │
                         │  └─────────────────────────────────────────┘│              │
                         │  ┌─────────────────────────────────────────┐│              │
-  监控 / REST 客户端 ────┤  │   axum 控制面 (tokio, 独立核组)         ││              │
+  监控 / REST 客户端 ────┤  │   axum 控制面 (tokio, worker_threads(2)) ││              │
                         │  │   /metrics /healthz /readyz /api/v1/*   ││              │
-                        │  │   ├── ConfigController (热变更)         ││              │
+                        │  │   ├── RuntimeConfigStore (热变更)       ││              │
                         │  │   └── CredentialProvider trait ──┐      ││              │
                         │  └──────────────────────────────────┼──────┘│              │
                         │                                     ▼      │              │
@@ -104,33 +105,42 @@ quickrelay/
 │   ├── quickrelay-protocol/   # 纯协议层：STUN/TURN 编解码、integrity、attribute 表
 │   │                          #   依赖：bytes, hmac, sha1, sha2
 │   │                          #   无 I/O、无锁、无 tokio —— 可独立单测与 fuzz
+│   ├── quickrelay-binding/    # Binding 语义判定 + ICE 校验（CHANGE-REQUEST / 角色冲突）
+│   │                          #   零依赖：不依赖 protocol，不碰 socket —— 纯逻辑
 │   ├── quickrelay-core/       # 状态层：AllocShard、PeerShard、状态机、time wheel、
-│   │                          #   限速桶。依赖 quickrelay-protocol；无 I/O
-│   ├── quickrelay-transport/  # I/O 层：EpollTransport / IouringTransport / IocpTransport、
-│   │                          #   socket2 封装、TLS 记录层（RFC 7635 / 8326）
+│   │                          #   限速桶、PortPool。依赖 protocol + auth；无 I/O
+│   ├── quickrelay-transport/  # I/O 层：mio Worker（SO_REUSEPORT）、UDP/TCP framing
+│   │                          #   生产依赖仅 socket2 + mio + bytes；
+│   │                          #   ⚠️ TLS 记录层（RFC 7635 / 8326）不在本 crate，见下注
 │   ├── quickrelay-auth/       # 认证：nonce、long-term/ephemeral/static key、
 │   │                          #   CredentialProvider trait
-│   ├── quickrelay-config/     # 配置：clap + serde + toml、ConfigController 热变更
+│   ├── quickrelay-config/     # 配置：clap + serde + toml、RuntimeConfigStore 热变更
 │   ├── quickrelay-metrics/    # 指标 + 健康检查 + REST 端点（axum）
-│   └── quickrelay-server/     # 组合层：worker 启动、装配、信号处理（最终二进制）
+│   └── quickrelay-server/     # 组合层：worker 启动、装配、TLS 记录层（src/tls.rs）、
+│                             #   信号处理（最终二进制）
 ├── docs/
 ├── scripts/
 └── config.example.toml
 ```
 
+> **TLS 归属修正**：本节 v2 原文把 RFC 7635 / 8326 的 TLS 记录层划给 `quickrelay-transport`。当前实现中 `rustls` 的**生产依赖声明在 `quickrelay-server`**（`crates/quickrelay-server/Cargo.toml`），记录层驱动位于 `crates/quickrelay-server/src/tls.rs`（`TlsHandshake::advance`），而 `quickrelay-transport/Cargo.toml` 无 `rustls` 生产依赖。文档与代码不一致，以上述实际归属为准；`docs/architecture/workspace-layout.md` 已同步该偏差说明。
+
 **依赖方向（单向，禁止反向）**：
 
 ```
-quickrelay-server ──► core ──► protocol
-              │        │
-              ├──► transport ──► protocol
-              ├──► auth ──► protocol
-              ├──► config
-              └──► metrics
+quickrelay-server ──► protocol
+              │
+              ├──► binding        （零依赖，不依赖 protocol）
+              ├──► transport ────► protocol（仅 dev-dependency）
+              ├──► core ────────► protocol + auth
+              ├──► auth ────────► protocol
+              ├──► config ──────► core
+              └──► metrics ─────► auth + config
 ```
 
 - `protocol` 与 `core` 禁止依赖 `tokio` / `mio` —— 保证它们可以在无异步环境下 100% 单测 + fuzz。
-- `transport` 只通过 `Transport` trait 与 `core` 交互，不直接持有 `AllocShard`。
+- `binding` 零依赖：不依赖 `protocol`（输入为纯值类型，由 `server` 做双向映射）、不碰任何 socket。
+- `transport` 只通过 `Transport` trait 与 `core` 交互，不直接持有 `AllocShard`；生产依赖仅 `socket2` + `mio` + `bytes`。
 - `server` 是唯一允许做依赖装配的 crate。
 
 ---
@@ -149,6 +159,12 @@ quickrelay-server ──► core ──► protocol
 | 控制面区 | 4（默认，`--n-control-threads`） | `tokio` 多核运行时 | axum 路由：`/metrics`、`/healthz`、`/readyz`、REST 动态变更 |
 | 回收区 | 0 | —— | 无独立回收线程；超时回收由 worker 在事件循环内按 tick 完成 |
 | 统计聚合区 | 1 | `tokio` spawn | 每 10s 把 `metrics` Registry 聚合进 Prometheus 导出器 |
+
+> **实现 vs 目标模型（配置模式，`--config <PATH>`，`crates/quickrelay-server/src/main.rs` 为权威）**：上表是 CLI 目标模型。实际统一生产路径（`run_configured_mode`）为：
+> - **数据面**：`thread::Builder::new().name("quickrelay-turn-0")` 单 worker 线程，内部 `TurnEngine::run()` 的 `mio::Poll` 循环（`main.rs` L382-389）。
+> - **控制面**：`tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()`（`main.rs` L400-404），axum `build_router` + TCP/TLS framed listener 均在其内（`main.rs` L425-451）。
+> - CLI 模式（无 `--config`）则按 `--workers`（默认 `nproc`）生成 `quickrelay-worker-N` 线程（`main.rs` L280-288），每线程一个 `mio::Poll` + `SO_REUSEPORT`。
+> 两模式共享同一 `quickrelay-transport::worker::Worker` 与 `AllocShard` 分片不变式；数据面均不经过 tokio task 调度。
 
 ### 2.2 为何不用 `SO_REUSEPORT` + 每核 worker vs io_uring 之外的第三种模型
 
@@ -194,8 +210,8 @@ Worker::run(self) -> !
 ```
 ① 内核 UDP 协议栈
      └──► ② SO_REUSEPORT hash(四元组) ──► 选中 Worker N 的 listening socket
-              └──► ③ epoll 就绪（EpollTransport）
-                     └──► ④ recvmsg 直写 worker 线程栈上 buf: [u8; 65535]
+              └──► ③ mio::Poll::poll 就绪（worker.rs，跨平台 epoll/kqueue/wepoll 抽象）
+                     └──► ④ recvmsg 直写 worker 线程栈上 buf: [u8; MAX_UDP_DATAGRAM]
                             （Linux: recvmsg + MSG_DONTWAIT；io_uring feature: provided buffer）
                             └──► ⑤ quickrelay-protocol::Message::parse(buf)
                                    零拷贝 Bytes，校验：
@@ -337,7 +353,7 @@ pub struct PeerEntry {
 - **按地址段 + 端口 range 切块**：`relay-range = 192.0.2.0/24,3478-3487` 表示 256 IP × 10 port = 2560 地址槽。
 - 每 worker 持有**独立子池**（把地址槽按 worker 数切分），O(1) 分配（预分配数组 + 位图），无锁。
 - **端口 0 语义**：STUN/TURN 请求若源端口为 0，服务端用**同一源端口**回应（coturn 行为，避免 NAT 映射被破坏）。实现为：worker 的 sending socket 对源端口 0 的目标使用 `SO_REUSEADDR` 绑定到 0 端口的专用 socket（Linux 上 `UDP bind to port 0 with SO_REUSEADDR`），或用 `sendmsg` 的 `IP_PKTINFO`/`SO_BINDTODEVICE` + `GRND` 回环路径。**明确结论：使用 Linux `bind(0)` + `SO_REUSEADDR` 的多 socket 池（每 worker 预建 1024 个源端口 0 发送 socket），Windows 上降级为「源端口为 0 的包改用 sending socket 的正常源端口发送 + 记录告警」**，因为 Windows UDP 不支持 bind-to-port-0 的语义。此差异写入文档与运维手册。
-- 地址耗尽 → `508 Insufficient Capacity`（RFC 6051 §12.1.17），且**不重试、不回收**（回收入 queue）。
+- 地址耗尽 → `508 Insufficient Capacity`（RFC 8656 §19），且**不重试、不回收**（回收入 queue）。
 
 ### 4.4 会话/连接表（TCP 与 TLS 路径）
 
@@ -351,12 +367,11 @@ TURN over TCP / TLS over TCP 的连接由 `tokio` 的 `TcpTurnHandler` 管理，
 
 | 对象 | 默认值 | 依据 |
 | --- | --- | --- |
-| Allocation lifetime | 默认 300 s，`--max-alloc-lifetime` 上限，`--min-timeout`/`--max-timeout` 裁剪 | RFC 6051 §13.3 |
-| Refresh 后的剩余 lifetime | 每次 `Refresh` 重置为配置值，上限裁剪 | RFC 6051 §6.8 |
-| 5-tuple permission | 600 s（`--max-timeout`） | coturn 默认 |
-| Permission（peer 地址，无限速） | 2 h（`--permission-lifetime`） | coturn 默认 |
-| Channel（`CHANNEL-NUMBER` 绑定） | 跟随 permission 过期 | RFC 6062 |
-| Nonce | 60 s（`--max-nonce-age` 默认 60，可调至 coturn 默认 3600） | 见协议矩阵 §5 |
+| Allocation lifetime | 默认 **600 s**（`shard.rs` `DEFAULT_LIFETIME_SECS`），上限 `MAX_LIFETIME_SECS` 3600 s，`--min-timeout`/`--max-timeout` 裁剪 | RFC 8656 §6.2 |
+| Refresh 后的剩余 lifetime | 每次 `Refresh` 重置为配置值，上限裁剪 | RFC 8656 §8 |
+| 5-tuple permission | **300 s**（`shard.rs` `PERMISSION_LIFETIME_SECS`） | RFC 8656 §9 |
+| Channel（`CHANNEL-NUMBER` 绑定） | 跟随 permission 过期（`CHANNEL_LIFETIME_SECS` 600 s） | RFC 8656 §12.4 |
+| Nonce | **600 s**（`nonce.rs` `DEFAULT_NONCE_TTL_SECS`，权威；重放表 65,536 项、5 s 时钟容差） | 见协议矩阵 §5 |
 | 空闲 allocation 检测 | 无独立空闲超时；lifetime 到期即回收 | 简化 |
 | STUN 事务（服务端不缓存事务，只回包） | N/A | 无状态 |
 
@@ -458,7 +473,7 @@ TURN over TCP / TLS over TCP 的连接由 `tokio` 的 `TcpTurnHandler` 管理，
 | TimeWheel | 64 KB | 64 KB | 与总量无关 |
 | 栈缓冲（per worker） | 64 KB（8 worker） | 64 KB | 65,535 B + 控制 |
 | TCP/TLS 句柄 | 32 KB | 0.2 MB | 32 B/连接，按 5,000 连接上限 |
-| ConfigController / REST 控制面 | — | 16 MB | 运行态配置副本、鉴权态、指标注册表、RwLock 与 axum 路由（控制面主导项） |
+| `RuntimeConfigStore` / `ControlPlaneState`（控制面） | — | 16 MB | `RuntimeConfigStore`（`quickrelay-config`）持有运行态覆盖副本（`RwLock<RuntimeOverrides>`）；`ControlPlaneState`（`quickrelay-metrics`）聚合 `MetricsRegistry`、`RestConfig`、`AccessPolicy`、防重放签名表与 axum 路由——控制面主导项 |
 | **合计** | **~0.7 MB** | **~16 MB** | |
 
 **结论**：单实例状态表本体 ~4 MB，进程常驻预算 **~16 MB**（控制面是主要占位）。这是 [YEJ-135] 500 路视频的 **10× 抗突发余量**，不是目标上限。
@@ -626,15 +641,15 @@ v2 修订（[YEJ-167]，2026-09-16）：v1 的「端点清单（只此五个，�
 
 ### 9.4 实现约束、不变式与回滚语义
 
-`ConfigController` 是一个 `Arc<RwLock<RuntimeConfig>>`。以下三条是硬性不变式：
+`RuntimeConfigStore`（`crates/quickrelay-config/src/lib.rs`）是 `{ startup: RuntimeOverrides, current: RwLock<RuntimeOverrides> }`——启动值快照 + 运行态 RwLock。以下三条是硬性不变式：
 
-1. **读路径不进包级转发热路径**：包级转发路径（§3.2）不读取 `RuntimeConfig`。限速与流开关的生效点在**分配 / 建权 / 建 channel 时**（读一次 `RwLockReadGuard`，~500 ns），不在每包循环里。不缓存到 `thread_local`——缓存会导致配置漂移不可预测。
+1. **读路径不进包级转发热路径**：包级转发路径（§3.2）不读取 `RuntimeOverrides`。限速与流开关的生效点在**分配 / 建权 / 建 channel 时**（读一次 `RwLockReadGuard`，~500 ns），不在每包循环里。不缓存到 `thread_local`——缓存会导致配置漂移不可预测。
 2. **写锁持有 < 1 ms**：写路径只在控制面线程执行，写锁内只允许内存赋值与事件发布，禁止 I/O、禁止格式化日志、禁止网络调用。
-3. **限速变更的硬性语义**：**已存在的 allocation 保持旧限速，只对新建 allocation 生效**。理由：Allocate 应答中已通过 `D4-LIMIT`（§3.1 步骤 ⑧）向客户端承诺了上限，运行中收紧会破坏已协商的承诺并导致客户端误判带宽。这条语义必须有测试（[YEJ-153] 验收标准 #6）。
+3. **限速变更的硬性语义**：**已存在的 allocation 保持旧限速，只对新建 allocation 生效**。理由：Allocate 应答中已向客户端承诺了带宽上限，运行中收紧会破坏已协商的承诺并导致客户端误判带宽。这条语义必须有测试（[YEJ-153] 验收标准 #6）。
 
 **回滚语义**：
 
-- `DELETE /api/v1/config/{key}` = **将该键回滚到启动值**（不是清空运行态）。启动值来自文件 + CLI 的最终合成结果，启动时快照到 `RuntimeConfig::baseline`。
+- `DELETE /api/v1/config/{key}` = **将该键回滚到启动值**（不是清空运行态）。启动值来自文件 + CLI 的最终合成结果，启动时快照到 `RuntimeConfigStore::startup`。
 - **例外：凭证类键返回 409**。凭证类键 = `users`（临时 `user:pass`）、`static-secret`、`realm`。对这三项的 DELETE 返回 **409**，响应体说明原因：
   - `users` 的**只增不减**是运维可预期的安全方向，删除会破坏已建立 allocation 的认证状态（已签发 nonce 与既有连接的凭证语义）；
   - `static-secret` / `realm` 回滚到启动值会让**已签发 nonce 全部失效**，等价于强制所有客户端重新认证，破坏面远大于收益。
