@@ -15,6 +15,9 @@
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+
 /// Maximum datagrams processed in a single batch syscall.
 pub const MAX_BATCH_SIZE: usize = 64;
 
@@ -31,25 +34,36 @@ pub struct BatchPacket {
 mod linux {
     use super::{BatchPacket, MAX_BATCH_SIZE};
     use std::io;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     /// Decode a `sockaddr_storage` filled by the kernel into a [`SocketAddr`].
+    ///
+    /// `ss_family` is the first field of `sockaddr_storage`, and the union tail
+    /// is whatever the kernel wrote for the matched address family. Matching on
+    /// `ss_family` first makes the reinterpret casts sound.
     fn storage_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-        // `ss_family` is the first field; `sockaddr_storage` is zeroed apart
-        // from what the kernel writes, so matching on it is sound.
-        let family = unsafe { (*storage).ss_family };
+        // SAFETY: `ss_family` is a plain `sa_family_t` field at offset 0; the
+        // kernel always initializes it before filling the union tail.
+        const AF_INET_U16: u16 = libc::AF_INET as u16;
+        const AF_INET6_U16: u16 = libc::AF_INET6 as u16;
+        let family = storage.ss_family as u16;
         match family {
-            libc::AF_INET => {
-                let sa =
-                    unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
+            AF_INET_U16 => {
+                // SAFETY: `sockaddr_storage` is large enough and aligned for a
+                // `sockaddr_in`; the kernel wrote an AF_INET address here.
+                let sa = unsafe {
+                    &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in)
+                };
                 let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
                 Some(SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sa.sin_port))))
             }
-            libc::AF_INET6 => {
+            AF_INET6_U16 => {
+                // SAFETY: same cast rationale for AF_INET6.
                 let sa = unsafe {
                     &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6)
                 };
-                let ip = Ipv6Addr::from(unsafe { sa.sin6_addr }.octets());
+                // `sin6_addr.s6_addr` is `[u8; 16]`; `octets()` is the std view.
+                let ip = std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr);
                 Some(SocketAddr::V6(SocketAddrV6::new(
                     ip,
                     u16::from_be(sa.sin6_port),
@@ -63,23 +77,27 @@ mod linux {
 
     /// Encode a [`SocketAddr`] into a zeroed `sockaddr_storage`.
     fn addr_to_storage(addr: SocketAddr) -> libc::sockaddr_storage {
+        // SAFETY: `sockaddr_storage` is all-zeros until we set `ss_family` and
+        // fill the matching union arm, so the returned value is initialized.
         let mut storage = unsafe { std::mem::zeroed::<libc::sockaddr_storage>() };
-        let family = unsafe { &mut (*storage).ss_family };
         match addr {
             SocketAddr::V4(v4) => {
+                storage.ss_family = libc::AF_INET as libc::sa_family_t;
+                // SAFETY: writing through the `sockaddr_in` view of a
+                // `sockaddr_storage` is the standard pattern for AF_INET.
                 let sa = unsafe {
-                    &mut *(storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_in)
+                    &mut *(&mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_in)
                 };
-                *family = libc::AF_INET;
                 sa.sin_addr.s_addr = v4.ip().to_bits().to_be();
                 sa.sin_port = v4.port().to_be();
             }
             SocketAddr::V6(v6) => {
+                storage.ss_family = libc::AF_INET6 as libc::sa_family_t;
+                // SAFETY: writing through the `sockaddr_in6` view for AF_INET6.
                 let sa = unsafe {
-                    &mut *(storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_in6)
+                    &mut *(&mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_in6)
                 };
-                *family = libc::AF_INET6;
-                (unsafe { sa.sin6_addr }) = v6.ip().into();
+                sa.sin6_addr.s6_addr = v6.ip().octets();
                 sa.sin6_port = v6.port().to_be();
                 sa.sin6_flowinfo = v6.flowinfo();
                 sa.sin6_scope_id = v6.scope_id();
@@ -89,16 +107,16 @@ mod linux {
     }
 
     /// Build `cap` `mmsghdr` entries pointing at caller-owned buffers/addrs.
-    fn build_msgs<'a>(
-        addrs: &'a mut [libc::sockaddr_storage],
-        iovecs: &'a mut [libc::iovec],
-        msgs: &'a mut [libc::mmsghdr],
+    fn build_msgs(
+        addrs: &mut [libc::sockaddr_storage],
+        iovecs: &mut [libc::iovec],
+        msgs: &mut [libc::mmsghdr],
     ) {
         for i in 0..msgs.len() {
-            msgs[i].msg_hdr.msg_name = addrs[i].as_mut_ptr() as *mut libc::c_void;
+            msgs[i].msg_hdr.msg_name = &mut addrs[i] as *mut libc::sockaddr_storage as *mut libc::c_void;
             msgs[i].msg_hdr.msg_namelen =
                 std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            msgs[i].msg_hdr.msg_iov = iovecs[i].as_mut_ptr();
+            msgs[i].msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
             msgs[i].msg_hdr.msg_iovlen = 1;
         }
     }
@@ -113,8 +131,9 @@ mod linux {
             return Ok(Vec::new());
         }
         let mut bufs: Vec<Vec<u8>> = (0..cap).map(|_| vec![0u8; mtu]).collect();
-        let mut addrs: Vec<libc::sockaddr_storage> =
-            (0..cap).map(|_| unsafe { std::mem::zeroed() }).collect();
+        let mut addrs: Vec<libc::sockaddr_storage> = (0..cap)
+            .map(|_| unsafe { std::mem::zeroed() })
+            .collect();
         // iovecs are built from raw pointers so `bufs` stays mutable afterwards.
         let mut iovecs: Vec<libc::iovec> = bufs
             .iter_mut()
@@ -123,10 +142,23 @@ mod linux {
                 iov_len: mtu,
             })
             .collect();
-        let mut msgs: Vec<libc::mmsghdr> = (0..cap).map(|_| std::mem::zeroed()).collect();
+        let mut msgs: Vec<libc::mmsghdr> = (0..cap)
+            .map(|_| unsafe { std::mem::zeroed() })
+            .collect();
         build_msgs(&mut addrs, &mut iovecs, &mut msgs);
 
-        let n = unsafe { libc::recvmmsg(fd, msgs.as_mut_ptr(), cap as libc::c_uint, 0) };
+        // SAFETY: `msgs` is `cap` initialized entries; the kernel writes the
+        // received length into `msg_len` and the source address into `msg_name`
+        // on success. `cap` is clamped to <= 64 (UIO_MAXIOV).
+        let n = unsafe {
+            libc::recvmmsg(
+                fd,
+                msgs.as_mut_ptr(),
+                cap as libc::c_uint,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
@@ -137,9 +169,10 @@ mod linux {
 
         let mut out = Vec::with_capacity(n as usize);
         for i in 0..n as usize {
-            // The kernel writes the received length back into `iov_len`.
-            let len = iovecs[i].iov_len as usize;
-            if len == 0 {
+            // `msg_len` carries the actual received datagram length; `iov_len`
+            // stays at `mtu` because recvmmsg does not rewrite the iovec.
+            let len = msgs[i].msg_len as usize;
+            if len == 0 || len > mtu {
                 continue;
             }
             let src = match storage_to_addr(&addrs[i]) {
@@ -168,12 +201,19 @@ mod linux {
                 iov_len: payload.len(),
             })
             .collect();
-        let mut addrs: Vec<libc::sockaddr_storage> =
-            packets[..cap].iter().map(|(_, dst)| addr_to_storage(*dst)).collect();
-        let mut msgs: Vec<libc::mmsghdr> = (0..cap).map(|_| std::mem::zeroed()).collect();
+        let mut addrs: Vec<libc::sockaddr_storage> = packets[..cap]
+            .iter()
+            .map(|(_, dst)| addr_to_storage(*dst))
+            .collect();
+        let mut msgs: Vec<libc::mmsghdr> = (0..cap)
+            .map(|_| unsafe { std::mem::zeroed() })
+            .collect();
         build_msgs(&mut addrs, &mut iovecs, &mut msgs);
 
-        let n = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), cap as libc::c_uint, 0) };
+        // SAFETY: same invariant as recv_batch.
+        let n = unsafe {
+            libc::sendmmsg(fd, msgs.as_mut_ptr(), cap as libc::c_uint, 0)
+        };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
@@ -188,6 +228,7 @@ mod linux {
 }
 
 /// Fallback for targets without `recvmmsg`/`sendmmsg`: one syscall per packet.
+#[cfg(not(target_os = "linux"))]
 fn recv_batch_fallback(
     sock: &UdpSocket,
     max_packets: usize,
@@ -214,6 +255,7 @@ fn recv_batch_fallback(
     Ok(out)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn send_batch_fallback(sock: &UdpSocket, packets: &[(&[u8], SocketAddr)]) -> io::Result<usize> {
     let mut sent = 0usize;
     for &(payload, dst) in packets.iter().take(MAX_BATCH_SIZE) {
