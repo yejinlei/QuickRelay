@@ -45,6 +45,10 @@ const INSTANCE_LABEL: &str = "instance";
 /// we remember the previous snapshot (`prev_counters`) and call `inc_by(delta)`.
 /// Histograms have no tick input — the data plane calls [`MetricsRegistry::observe_relay_payload`]
 /// at packet-transit time.
+/// Drain-state change callback invoked when the server enters/exits graceful
+/// drain mode. Kept behind a `Mutex` so it can be swapped at runtime.
+type DrainHook = Box<dyn Fn(bool) + Send + Sync>;
+
 pub struct MetricsRegistry {
     // --- gauge inputs (can go up or down) ---
     pub active_allocations: AtomicU64,
@@ -93,12 +97,17 @@ pub struct MetricsRegistry {
     counter_channel_bind_requests: CounterVec,
     counter_connect_requests: CounterVec,
     counter_connection_bind_requests: CounterVec,
+    /// Per-user cumulative relayed bytes. Labels: `instance`, `user`.
+    counter_relayed_bytes_per_user: CounterVec,
 
     histogram_relay_payload_size: HistogramVec,
 
     // --- delta-flush bookkeeping ---
     // Order mirrors the `C_FIELDS` array below for a single loop.
     prev_counters: Mutex<Vec<u64>>,
+    /// Previous absolute per-user totals, to compute restart-safe deltas in
+    /// `flush_per_user`.
+    prev_user_bytes: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 // Counters that use delta-flush. Keeping this in one array means flush()
@@ -211,6 +220,17 @@ impl MetricsRegistry {
             "quickrelay_connection_bind_requests_total",
             "Successful RFC 6062 ConnectionBind requests."
         );
+        let counter_relayed_bytes_per_user = CounterVec::new(
+            Opts::new(
+                "quickrelay_relayed_bytes_per_user_total",
+                "Cumulative relayed payload bytes attributed to each authenticated user.",
+            ),
+            &[INSTANCE_LABEL, "user"],
+        )
+        .expect("counter");
+        registry
+            .register(Box::new(counter_relayed_bytes_per_user.clone()))
+            .unwrap();
 
         let histogram_relay_payload_size = HistogramVec::new(
             HistogramOpts::new(
@@ -268,8 +288,10 @@ impl MetricsRegistry {
             counter_channel_bind_requests,
             counter_connect_requests,
             counter_connection_bind_requests,
+            counter_relayed_bytes_per_user,
             histogram_relay_payload_size,
             prev_counters: Mutex::new(prev),
+            prev_user_bytes: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -380,6 +402,29 @@ impl MetricsRegistry {
         self.flush_counters();
     }
 
+    /// Publish per-user cumulative relayed bytes. `snapshot` is the engine's
+    /// `user_bytes_snapshot()` — absolute totals. We track the previous total
+    /// per user so only the delta is added to the prometheus counter, which is
+    /// restart-safe (a counter never decreases).
+    pub fn flush_per_user(&self, snapshot: &std::collections::HashMap<String, u64>) {
+        let instance = self.instance.clone();
+        let mut prev = self.prev_user_bytes.lock().unwrap();
+        for (user, &total) in snapshot {
+            let prev_total = prev.get(user).copied().unwrap_or(0);
+            let delta = total.saturating_sub(prev_total);
+            let labels = [instance.as_str(), user.as_str()];
+            if let Ok(c) = self.counter_relayed_bytes_per_user.get_metric_with_label_values(&labels) {
+                if delta > 0 {
+                    c.inc_by(delta as f64);
+                }
+            }
+            prev.insert(user.clone(), total);
+        }
+        // Drop users that no longer have live allocations so their metric
+        // series disappears (the counter value is already published).
+        prev.retain(|user, _| snapshot.contains_key(user));
+    }
+
     /// Called by the data plane whenever a relayed payload goes through.
     pub fn observe_relay_payload(&self, bytes: usize) {
         let l = self.label_values();
@@ -433,7 +478,7 @@ pub struct ControlPlaneState {
     pub rest_config: RestConfig,
     pub access_policy: RwLock<AccessPolicy>,
     seen_signatures: Mutex<HashMap<String, u64>>,
-    drain_hook: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    drain_hook: Mutex<Option<DrainHook>>,
 }
 
 impl ControlPlaneState {
@@ -534,6 +579,7 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
             .route("/api/v1/config/:key", patch(patch_config).delete(delete_config))
             .route("/api/v1/acl", get(get_acl).post(post_acl))
             .route("/api/v1/drain", post(post_drain))
+            .route("/api/v1/credentials", post(post_credentials))
             .route("/api/v1/perf/run", post(post_perf_run));
     }
 
@@ -726,6 +772,80 @@ async fn post_perf_run(
     )
 }
 
+/// Mint a short-lived TURN credential for WebRTC clients that cannot hold a
+/// long-term password (coturn `use-auth-secret` / `turn REST API` convention).
+///
+/// The response mirrors what a client feeds into ICE:
+/// `{"username": "<expiry>:<user>", "password": "<base64 HMAC-SHA1>", "realm": "<realm>", "ttl": N}`.
+///
+/// The `username` is `<expiry_unix_secs>:<user>` and the `password` is
+/// `base64(HMAC-SHA1(secret, username))` — exactly what `ephemeral_password`
+/// computes on the TURN auth side, so the server verifies it without storing
+/// any state. Disabled unless `[rest] ephemeral_secret` (or the
+/// `[auth] static_auth_secret` fallback in main.rs) is configured.
+async fn post_credentials(
+    State(st): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    if let Err(code) = st.check_rest_auth(&headers, "POST", "/api/v1/credentials", &body, unix_now())
+    {
+        return (code, "auth failed\n".to_owned());
+    }
+    let Some(secret) = st.rest_config.ephemeral_secret.as_deref() else {
+        return (StatusCode::NOT_IMPLEMENTED, "credential minting disabled\n".to_owned());
+    };
+
+    // Body: JSON `{"username": "alice", "ttl": 300}` — `username` is the
+    // *user* portion (expiry is prepended by us); `ttl` defaults to 300 s
+    // (the coturn default) and is clamped to a sane range.
+    //
+    // Parsed by hand to avoid a serde_json / derive dependency on this
+    // crate: we only need two optional string fields.
+    let (user, ttl) = parse_cred_request(&body);
+    let user = if user.is_empty() { "anonymous" } else { &user };
+    let ttl = ttl.clamp(30, 86_400);
+    let expiry = unix_now().saturating_add(ttl);
+    let username = format!("{expiry}:{user}");
+    let password = quickrelay_auth::ephemeral_password(&username, secret.as_bytes());
+    let realm = st.rest_config.realm.as_deref().unwrap_or("");
+    (
+        StatusCode::OK,
+        format!(
+            "{{\"username\":\"{username}\",\"password\":\"{password}\",\"realm\":\"{realm}\",\"ttl\":{ttl}}}\n"
+        ),
+    )
+}
+
+/// Extract `username` and `ttl` from a JSON-ish credential request body.
+/// Returns `(username, ttl)`; an unparseable body yields `("", 300)` so the
+/// handler falls back to anonymous with the default TTL rather than 4xx-ing
+/// on minor formatting variance.
+fn parse_cred_request(body: &str) -> (String, u64) {
+    let mut user = String::new();
+    let mut ttl: u64 = 300;
+    // Strip whitespace and outer braces, then split on commas.
+    let trimmed = body.trim().trim_start_matches('{').trim_end_matches('}');
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        let Some((key, raw_val)) = part.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('"');
+        let val = raw_val.trim().trim_matches('"');
+        match key {
+            "username" => user = val.to_owned(),
+            "ttl" => {
+                if let Ok(t) = val.parse() {
+                    ttl = t;
+                }
+            }
+            _ => {}
+        }
+    }
+    (user, ttl)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -823,6 +943,95 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert!(observed.load(Ordering::Relaxed), "data plane must be drained");
+    }
+
+    #[tokio::test]
+    async fn credentials_endpoint_mints_valid_ephemeral_credential() {
+        let cfg = QuickRelayConfig::default();
+        let runtime = Arc::new(RuntimeConfigStore::from_config(&cfg));
+        let metrics = MetricsRegistry::new("relay-1", 5000);
+        let rest = RestConfig {
+            enabled: true,
+            ephemeral_secret: Some("shared-secret".into()),
+            realm: Some("qr-realm".into()),
+            ..RestConfig::default()
+        };
+        let state = ControlPlaneState::new("relay-1", metrics, runtime, rest);
+        let app = build_router(state);
+
+        let body = r#"{"username": "alice", "ttl": 600}"#;
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/credentials")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "credential minting must succeed");
+
+        let txt = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let txt = String::from_utf8_lossy(&txt);
+        assert!(txt.contains("\"username\":\""), "must contain username, got {txt}");
+        assert!(txt.contains("\"realm\":\"qr-realm\""), "must echo realm, got {txt}");
+        assert!(txt.contains("\"ttl\":600"), "must carry ttl, got {txt}");
+
+        // The minted password must verify via the same derivation the data
+        // plane uses (ephemeral_password). Extract username+password, then
+        // recompute HMAC-SHA1 and compare.
+        let username = txt
+            .split("\"username\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("")
+            .to_owned();
+        let password = txt
+            .split("\"password\":\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap_or("")
+            .to_owned();
+        assert!(!username.is_empty() && !password.is_empty());
+        let recomputed = quickrelay_auth::ephemeral_password(&username, b"shared-secret");
+        assert_eq!(password, recomputed, "minted password must be HMAC-SHA1(secret, username)");
+    }
+
+    #[tokio::test]
+    async fn credentials_endpoint_disabled_without_secret() {
+        let cfg = QuickRelayConfig::default();
+        let runtime = Arc::new(RuntimeConfigStore::from_config(&cfg));
+        let metrics = MetricsRegistry::new("relay-1", 5000);
+        let rest = RestConfig { enabled: true, ..RestConfig::default() };
+        let state = ControlPlaneState::new("relay-1", metrics, runtime, rest);
+        let app = build_router(state);
+
+        let r = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/credentials")
+                    .body(Body::from(r#"{"username":"bob","ttl":60}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_IMPLEMENTED, "minting must be disabled");
+    }
+
+    #[test]
+    fn parse_cred_request_extracts_fields() {
+        let (u, t) = parse_cred_request(r#"{"username": "carol", "ttl": 120}"#);
+        assert_eq!(u, "carol");
+        assert_eq!(t, 120);
+        let (u, t) = parse_cred_request(r#"{"username":"dave"}"#);
+        assert_eq!(u, "dave");
+        assert_eq!(t, 300, "default ttl");
+        let (u, t) = parse_cred_request("garbage");
+        assert_eq!(u, "");
+        assert_eq!(t, 300);
     }
 
     #[tokio::test]

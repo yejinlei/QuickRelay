@@ -42,6 +42,8 @@ socket2 = { version = "0.5", features = ["all"] }
 mio = "1"
 # Linux only, behind the `transport-uring` feature (see tech-stack.md §2).
 io-uring = "0.7"
+# Linux batch UDP syscalls (recvmmsg/sendmmsg). cfg-gated, never on Windows/macOS.
+libc = "0.2"
 
 # --- quickrelay-server (assembly, CLI, config) -----------------------------
 clap = { version = "4", features = ["derive"] }

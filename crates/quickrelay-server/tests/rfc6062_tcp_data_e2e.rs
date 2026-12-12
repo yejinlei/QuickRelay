@@ -290,7 +290,7 @@ fn connect_to_closed_port_returns_447() {
     )
     .unwrap();
     write_frame(&mut control_conn, &req);
-    assert_eq!(read_frame(&mut control_conn).len() > 20, true);
+    assert!(read_frame(&mut control_conn).len() > 20);
 
     let tx = TransactionId::random();
     let req = build_response(

@@ -11,7 +11,7 @@ use quickrelay_core::PortPool;
 use serde::{Deserialize, Serialize};
 
 /// Top-level static QuickRelay configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuickRelayConfig {
     #[serde(default)]
@@ -26,19 +26,6 @@ pub struct QuickRelayConfig {
     pub rest: RestConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
-}
-
-impl Default for QuickRelayConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            turn: TurnConfig::default(),
-            tls: TlsConfig::default(),
-            auth: AuthFileConfig::default(),
-            rest: RestConfig::default(),
-            metrics: MetricsConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +207,15 @@ pub struct RestConfig {
     /// Maximum allowed clock skew in seconds for HMAC request timestamps.
     #[serde(default = "default_hmac_skew")]
     pub hmac_max_skew_secs: u64,
+    /// Shared secret for minting ephemeral TURN credentials
+    /// (`POST /api/v1/credentials`). Defaults to the value of
+    /// `[auth] static_auth_secret` when unset, so only one secret is configured.
+    #[serde(default)]
+    pub ephemeral_secret: Option<String>,
+    /// Realm echoed to clients in a minted credential's `REALM` attribute.
+    /// Defaults to `[auth] realm`.
+    #[serde(default)]
+    pub realm: Option<String>,
 }
 
 impl Default for RestConfig {
@@ -230,6 +226,8 @@ impl Default for RestConfig {
             bearer_token: None,
             hmac_secret: None,
             hmac_max_skew_secs: default_hmac_skew(),
+            ephemeral_secret: None,
+            realm: None,
         }
     }
 }

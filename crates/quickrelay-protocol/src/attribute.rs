@@ -327,6 +327,8 @@ pub enum AttrCode {
     ChannelNumber,
     /// 0x000D, LIFETIME (RFC 8656 Section 2.3.2).
     Lifetime,
+    /// 0x0011, MOBILITY (RFC 8656 Section 14.8).
+    Mobility,
     /// 0x0012, XOR-PEER-ADDRESS (RFC 8656 Section 2.3.3).
     XorPeerAddress,
     /// 0x0013, DATA (RFC 8656 Section 2.3.4).
@@ -411,6 +413,7 @@ impl AttrCode {
             AttrCode::UnknownAttributes => 0x000A,
             AttrCode::ChannelNumber => 0x000C,
             AttrCode::Lifetime => 0x000D,
+            AttrCode::Mobility => 0x0011,
             AttrCode::XorPeerAddress => 0x0012,
             AttrCode::Data => 0x0013,
             AttrCode::Realm => 0x0014,
@@ -460,6 +463,7 @@ impl AttrCode {
             0x000A => AttributeKind::Known(AttrCode::UnknownAttributes),
             0x000C => AttributeKind::Known(AttrCode::ChannelNumber),
             0x000D => AttributeKind::Known(AttrCode::Lifetime),
+            0x0011 => AttributeKind::Known(AttrCode::Mobility),
             0x0012 => AttributeKind::Known(AttrCode::XorPeerAddress),
             0x0013 => AttributeKind::Known(AttrCode::Data),
             0x0014 => AttributeKind::Known(AttrCode::Realm),
@@ -512,7 +516,7 @@ impl AttrCode {
             AttrCode::Fingerprint => Some(4),
             AttrCode::IceControlled | AttrCode::IceControlling => Some(8),
             AttrCode::IcePriority | AttrCode::Lifetime | AttrCode::ChannelNumber => Some(4),
-            AttrCode::UseCandidate | AttrCode::DontFragment => Some(0),
+            AttrCode::UseCandidate | AttrCode::DontFragment | AttrCode::Mobility => Some(0),
             AttrCode::RequestedAddressFamily | AttrCode::AdditionalAddressFamily => Some(1),
             AttrCode::ResponsePort => Some(2),
             AttrCode::ChangeRequest => Some(4),
@@ -554,6 +558,7 @@ impl AttrCode {
             AttrCode::UnknownAttributes => "UNKNOWN-ATTRIBUTES",
             AttrCode::ChannelNumber => "CHANNEL-NUMBER",
             AttrCode::Lifetime => "LIFETIME",
+            AttrCode::Mobility => "MOBILITY",
             AttrCode::XorPeerAddress => "XOR-PEER-ADDRESS",
             AttrCode::Data => "DATA",
             AttrCode::Realm => "REALM",
@@ -603,6 +608,7 @@ impl AttrCode {
             AttrCode::UnknownAttributes,
             AttrCode::ChannelNumber,
             AttrCode::Lifetime,
+            AttrCode::Mobility,
             AttrCode::XorPeerAddress,
             AttrCode::Data,
             AttrCode::Realm,
@@ -742,6 +748,9 @@ pub enum Attribute {
     EvenPort(Vec<u8>),
     /// DONT-FRAGMENT, zero-length.
     DontFragment,
+    /// MOBILITY (RFC 8656 Section 14.8), zero-length. Carried on an Allocate
+    /// request to migrate an existing allocation to a new client 5-tuple.
+    Mobility,
     /// ACCESS-TOKEN.
     AccessToken(Vec<u8>),
     /// PASSWORD-ALGORITHM, a single algorithm name.
@@ -805,6 +814,7 @@ pub const fn attribute_kind(attr: &Attribute) -> AttributeKind {
         Attribute::ReservationToken(_) => AttributeKind::Known(AttrCode::ReservationToken),
         Attribute::EvenPort(_) => AttributeKind::Known(AttrCode::EvenPort),
         Attribute::DontFragment => AttributeKind::Known(AttrCode::DontFragment),
+        Attribute::Mobility => AttributeKind::Known(AttrCode::Mobility),
         Attribute::AccessToken(_) => AttributeKind::Known(AttrCode::AccessToken),
         Attribute::PasswordAlgorithm(_) => AttributeKind::Known(AttrCode::PasswordAlgorithm),
         Attribute::PasswordAlgorithms(_) => AttributeKind::Known(AttrCode::PasswordAlgorithms),
@@ -1011,10 +1021,11 @@ pub fn parse_attribute_value(
             }
             Ok(Attribute::ConnectionId(buf.to_vec()))
         }
-        AttrCode::DontFragment | AttrCode::UseCandidate => {
+        AttrCode::DontFragment | AttrCode::UseCandidate | AttrCode::Mobility => {
             check_exact(code, buf, 0)?;
             Ok(match code {
                 AttrCode::DontFragment => Attribute::DontFragment,
+                AttrCode::Mobility => Attribute::Mobility,
                 _ => Attribute::UseCandidate,
             })
         }
@@ -1149,7 +1160,7 @@ pub fn write_attribute_value(
             }
             write_exact(out, b)
         }
-        Attribute::DontFragment | Attribute::UseCandidate => Ok(0),
+        Attribute::DontFragment | Attribute::UseCandidate | Attribute::Mobility => Ok(0),
         Attribute::PasswordAlgorithms(parts) => write_str(out, &parts.join(",")),
     }
 }
@@ -1278,14 +1289,14 @@ mod tests {
             assert_eq!(AttrCode::attr_from_wire(wire), AttributeKind::Known(code), "0x{wire:04x}");
             assert!(!code.name().is_empty());
         }
-        assert_eq!(AttrCode::all().count(), 42);
+        assert_eq!(AttrCode::all().count(), 43);
     }
 
     #[test]
     fn unregistered_code_is_unknown() {
         for code in [
             0x0000u16, 0x0002, 0x0004, 0x0005, 0x0007, 0x000B, 0x000E, 0x000F,
-            0x0010, 0x0011, 0x001F, 0x0021, 0x0023, 0x0028, 0x0029, 0x002B, 0x8005,
+            0x0010, 0x001F, 0x0021, 0x0023, 0x0028, 0x0029, 0x002B, 0x8005,
             0x8021, 0x8024, 0x802B, 0x802F,
         ] {
             assert_eq!(AttrCode::attr_from_wire(code), AttributeKind::Unknown(code), "0x{code:04x}");

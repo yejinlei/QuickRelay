@@ -18,6 +18,8 @@ socket2 = { workspace = true }
 # so both are listed here. Features are additive, so the workspace entry stays.
 mio = { workspace = true, features = ["net", "os-poll"] }
 bytes = { workspace = true }
+# Linux batch UDP syscalls (recvmmsg/sendmmsg); unused on Windows/macOS.
+libc = { workspace = true }
 
 [dev-dependencies]
 quickrelay-protocol = { workspace = true }

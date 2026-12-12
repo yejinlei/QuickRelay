@@ -151,6 +151,9 @@ pub struct Allocation {
     pub channels_by_peer: HashMap<SocketAddr, u16>,
     /// Per-allocation bandwidth limiter (retained at creation rate per architecture.md §9.4).
     pub rate_limiter: TokenBucket,
+    /// Cumulative relayed payload bytes (both directions) for this allocation.
+    /// Used only by the control-plane tick to expose per-user bandwidth.
+    pub bytes_transferred: u64,
     /// RFC 6062 peer TCP connections keyed by peer transport address.
     pub tcp_peers: HashMap<SocketAddr, TcpPeer>,
 }
@@ -171,6 +174,9 @@ pub struct AllocateResult {
     /// Address advertised to clients in XOR-RELAYED-ADDRESS (public EIP).
     pub advertised_addr: SocketAddr,
     pub lifetime_secs: u32,
+    /// `true` when this result reused an existing allocation via RFC 8656
+    /// MOBILITY rather than binding a fresh relay socket.
+    pub migrated: bool,
 }
 
 /// Per-worker lock-free TURN state shard.
@@ -276,6 +282,14 @@ impl AllocShard {
     }
 
     /// Handle TURN `Allocate` request (RFC 8656 §7).
+    ///
+    /// When `mobility` is set (the `MOBILITY` attribute, RFC 8656 §14.8) and
+    /// no allocation exists for `five_tuple` yet, the shard looks for an
+    /// existing allocation owned by the same `username` whose 5-tuple has
+    /// *changed* (the client moved networks) and migrates it to the new
+    /// 5-tuple instead of refusing. This keeps the relay port and every
+    /// permission / channel binding alive across a WiFi↔LTE handover, which
+    /// is the whole point of RFC 8656 MOBILITY.
     pub fn allocate(
         &mut self,
         five_tuple: FiveTuple,
@@ -283,6 +297,7 @@ impl AllocShard {
         requested_transport: u8,
         requested_lifetime: Option<u32>,
         now_secs: u64,
+        mobility: bool,
     ) -> Result<AllocateResult, TurnError> {
         if requested_transport != TRANSPORT_UDP && requested_transport != TRANSPORT_TCP {
             return Err(TurnError::UnsupportedTransport);
@@ -295,6 +310,60 @@ impl AllocShard {
             return Err(TurnError::AllocationMismatch(
                 "allocation already exists for 5-tuple",
             ));
+        }
+
+        // RFC 8656 §14.8 MOBILITY: the client is asking to move an existing
+        // allocation to a new 5-tuple (its address changed, e.g. WiFi→LTE).
+        // We can only honour it when there is exactly one live allocation for
+        // this username with a *different* 5-tuple and the same transport —
+        // otherwise we'd be guessing which allocation to move.
+        if mobility {
+            let mut candidate: Option<u64> = None;
+            for (id, alloc) in self.by_id.iter() {
+                if alloc.username == username
+                    && alloc.five_tuple != five_tuple
+                    && alloc.requested_transport == requested_transport
+                    && alloc.expires_at > now_secs
+                {
+                    // Ambiguous: more than one candidate, refuse rather than guess.
+                    if candidate.is_some() {
+                        return Err(TurnError::AllocationMismatch(
+                            "mobility: multiple allocations for user",
+                        ));
+                    }
+                    candidate = Some(*id);
+                }
+            }
+            if let Some(id) = candidate {
+                let old_tuple = self.by_id[&id].five_tuple;
+                self.by_tuple.remove(&old_tuple);
+                let alloc = self.by_id.get_mut(&id).unwrap();
+                alloc.five_tuple = five_tuple;
+                alloc.control_tuple = five_tuple;
+                alloc.expires_at = now_secs.saturating_add(
+                    requested_lifetime
+                        .unwrap_or(DEFAULT_LIFETIME_SECS)
+                        .clamp(1, MAX_LIFETIME_SECS) as u64,
+                );
+                let relay_addr = alloc.relay_addr;
+                let advertised_addr = SocketAddr::new(
+                    self.config.relay_advertise_ip.unwrap_or(self.config.relay_ip),
+                    relay_addr.port(),
+                );
+                self.by_tuple.insert(five_tuple, id);
+                let lifetime = alloc.expires_at.saturating_sub(now_secs) as u32;
+                self.expiry_heap.push(Reverse(ExpiryEntry {
+                    expires_at: alloc.expires_at,
+                    alloc_id: id,
+                }));
+                return Ok(AllocateResult {
+                    alloc_id: id,
+                    relay_addr,
+                    advertised_addr,
+                    lifetime_secs: lifetime,
+                    migrated: true,
+                });
+            }
         }
         if self.draining || self.by_id.len() >= self.config.max_allocations {
             if let Some(alt) = self.config.alternate_server {
@@ -318,7 +387,7 @@ impl AllocShard {
             return Err(TurnError::AllocationQuotaReached);
         }
 
-        let port = self.port_pool.allocate().ok_or_else(|| {
+        let port = self.port_pool.allocate().ok_or({
             if let Some(alt) = self.config.alternate_server {
                 TurnError::TryAlternate(alt)
             } else {
@@ -350,6 +419,7 @@ impl AllocShard {
             channels_by_num: HashMap::new(),
             channels_by_peer: HashMap::new(),
             rate_limiter: TokenBucket::new(self.config.max_bps_per_alloc, now_secs),
+            bytes_transferred: 0,
             tcp_peers: HashMap::new(),
         };
 
@@ -367,6 +437,7 @@ impl AllocShard {
             relay_addr,
             advertised_addr,
             lifetime_secs: lifetime,
+            migrated: false,
         })
     }
 
@@ -1030,6 +1101,31 @@ impl AllocShard {
         (perms, chans, pending)
     }
 
+    /// Accumulate `bytes` of relayed payload onto the allocation owned by
+    /// `relay_addr`. Called on the send fast path; O(1).
+    pub fn note_relayed(&mut self, relay_addr: SocketAddr, bytes: usize) {
+        if let Some(&id) = self.by_relay.get(&relay_addr) {
+            if let Some(alloc) = self.by_id.get_mut(&id) {
+                alloc.bytes_transferred = alloc
+                    .bytes_transferred
+                    .saturating_add(bytes as u64);
+            }
+        }
+    }
+
+    /// Per-user cumulative relayed bytes, gathered in one pass. Called once
+    /// per control-plane tick so O(N) is fine. Returns empty when there are no
+    /// live allocations.
+    pub fn user_bytes_snapshot(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for alloc in self.by_id.values() {
+            if alloc.bytes_transferred > 0 {
+                *out.entry(alloc.username.clone()).or_insert(0) += alloc.bytes_transferred;
+            }
+        }
+        out
+    }
+
     fn remove_allocation(&mut self, id: u64) -> Option<SocketAddr> {
         let alloc = self.by_id.remove(&id)?;
         self.by_tuple.remove(&alloc.five_tuple);
@@ -1082,18 +1178,18 @@ mod tests {
 
         // 1. Unsupported transport -> 442
         assert_eq!(
-            shard.allocate(t1, "alice", 6, Some(600), 100),
+            shard.allocate(t1, "alice", 6, Some(600), 100, false),
             Err(TurnError::UnsupportedTransport)
         );
 
         // 2. Valid Allocate -> succeeds
-        let res = shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100).unwrap();
+        let res = shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100, false).unwrap();
         assert_eq!(res.relay_addr.port(), 50000);
         assert_eq!(res.lifetime_secs, 600);
 
         // 3. Duplicate Allocate on same 5-tuple -> 437
         assert_eq!(
-            shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 101).unwrap_err().stun_error_code(),
+            shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 101, false).unwrap_err().stun_error_code(),
             437
         );
 
@@ -1153,9 +1249,9 @@ mod tests {
         })
         .unwrap();
 
-        shard.allocate(tuple(10001), "alice", TRANSPORT_UDP, Some(600), 100).unwrap();
+        shard.allocate(tuple(10001), "alice", TRANSPORT_UDP, Some(600), 100, false).unwrap();
         assert_eq!(
-            shard.allocate(tuple(10002), "bob", TRANSPORT_UDP, Some(600), 101),
+            shard.allocate(tuple(10002), "bob", TRANSPORT_UDP, Some(600), 101, false),
             Err(TurnError::TryAlternate(alt))
         );
 
@@ -1163,7 +1259,7 @@ mod tests {
         shard.refresh(tuple(10001), "alice", Some(0), 102).unwrap();
         shard.set_draining(true);
         assert_eq!(
-            shard.allocate(tuple(10003), "carol", TRANSPORT_UDP, Some(600), 103),
+            shard.allocate(tuple(10003), "carol", TRANSPORT_UDP, Some(600), 103, false),
             Err(TurnError::TryAlternate(alt))
         );
     }
@@ -1181,17 +1277,17 @@ mod tests {
         .unwrap();
 
         // One user takes 2 allocations from different 5-tuples
-        shard.allocate(tuple(10001), "alice", TRANSPORT_UDP, Some(600), 100).unwrap();
-        shard.allocate(tuple(10002), "alice", TRANSPORT_UDP, Some(600), 101).unwrap();
+        shard.allocate(tuple(10001), "alice", TRANSPORT_UDP, Some(600), 100, false).unwrap();
+        shard.allocate(tuple(10002), "alice", TRANSPORT_UDP, Some(600), 101, false).unwrap();
 
         // Third allocation from same user → quota hit → TryAlternate
         assert_eq!(
-            shard.allocate(tuple(10003), "alice", TRANSPORT_UDP, Some(600), 102),
+            shard.allocate(tuple(10003), "alice", TRANSPORT_UDP, Some(600), 102, false),
             Err(TurnError::TryAlternate(alt))
         );
 
         // Different user is fine
-        shard.allocate(tuple(10004), "bob", TRANSPORT_UDP, Some(600), 103).unwrap();
+        shard.allocate(tuple(10004), "bob", TRANSPORT_UDP, Some(600), 103, false).unwrap();
 
         // Without alternate_server, quota hit returns AllocationQuotaReached
         let mut shard_no_alt = AllocShard::new(ShardConfig {
@@ -1202,9 +1298,9 @@ mod tests {
             ..ShardConfig::default()
         })
         .unwrap();
-        shard_no_alt.allocate(tuple(10010), "eve", TRANSPORT_UDP, Some(600), 100).unwrap();
+        shard_no_alt.allocate(tuple(10010), "eve", TRANSPORT_UDP, Some(600), 100, false).unwrap();
         assert_eq!(
-            shard_no_alt.allocate(tuple(10011), "eve", TRANSPORT_UDP, Some(600), 101),
+            shard_no_alt.allocate(tuple(10011), "eve", TRANSPORT_UDP, Some(600), 101, false),
             Err(TurnError::AllocationQuotaReached)
         );
     }
@@ -1229,7 +1325,7 @@ mod tests {
                 server_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3478)),
                 transport: ClientTransport::Udp,
             };
-            shard.allocate(t, "bench", TRANSPORT_UDP, Some(60), 1000).unwrap();
+            shard.allocate(t, "bench", TRANSPORT_UDP, Some(60), 1000, false).unwrap();
         }
         assert_eq!(shard.active_allocations(), 5_000);
         // Architecture budget: ~16 MB for 5,000 allocations
@@ -1245,6 +1341,84 @@ mod tests {
     }
 
     #[test]
+    fn note_relayed_accumulates_per_user_bytes() {
+        let mut shard = AllocShard::new(ShardConfig {
+            relay_port_min: 51000,
+            relay_port_max: 51010,
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        let t1 = tuple(10001);
+        let t2 = tuple(10002);
+        let a1 = shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100, false).unwrap();
+        let a2 = shard.allocate(t2, "bob", TRANSPORT_UDP, Some(600), 100, false).unwrap();
+
+        // alice relays 100+50 bytes, bob relays 200.
+        shard.note_relayed(a1.relay_addr, 100);
+        shard.note_relayed(a1.relay_addr, 50);
+        shard.note_relayed(a2.relay_addr, 200);
+
+        let snap = shard.user_bytes_snapshot();
+        assert_eq!(snap.get("alice"), Some(&150));
+        assert_eq!(snap.get("bob"), Some(&200));
+        // Unknown relay address is a no-op.
+        shard.note_relayed("10.9.9.9:9".parse().unwrap(), 10);
+        assert_eq!(shard.user_bytes_snapshot().get("alice"), Some(&150));
+    }
+
+    #[test]
+    fn mobility_migrates_allocation_to_new_five_tuple() {
+        let mut shard = AllocShard::new(ShardConfig {
+            relay_port_min: 50000,
+            relay_port_max: 50010,
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        let t1 = tuple(10001);
+        let t1_moved = tuple(20001); // same client IP, new source port (WiFi→LTE)
+        let res = shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100, false).unwrap();
+        assert_eq!(res.relay_addr.port(), 50000);
+        assert!(!res.migrated);
+
+        // Re-Allocating the *same* 5-tuple without mobility -> 437 (RFC 8656).
+        assert_eq!(
+            shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 101, false).unwrap_err().stun_error_code(),
+            437
+        );
+
+        // New Allocate WITH mobility on a different 5-tuple -> migrates, same relay port
+        let res2 = shard.allocate(t1_moved, "alice", TRANSPORT_UDP, Some(600), 102, true).unwrap();
+        assert!(res2.migrated, "must be a mobility migration");
+        assert_eq!(res2.relay_addr.port(), 50000, "relay port preserved across handover");
+        assert_eq!(res2.alloc_id, res.alloc_id, "same allocation identity");
+
+        // Old 5-tuple is no longer routable.
+        assert_eq!(
+            shard.refresh(t1, "alice", Some(0), 103),
+            Err(TurnError::AllocationMismatch("no allocation for 5-tuple"))
+        );
+        // New 5-tuple refreshes fine.
+        assert!(shard.refresh(t1_moved, "alice", Some(600), 103).is_ok());
+    }
+
+    #[test]
+    fn mobility_without_candidate_creates_fresh_allocation() {
+        let mut shard = AllocShard::new(ShardConfig {
+            relay_port_min: 50020,
+            relay_port_max: 50030,
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        // No existing allocation for "alice": mobility flag degrades to a
+        // normal Allocate (new relay socket).
+        let res = shard
+            .allocate(tuple(10001), "alice", TRANSPORT_UDP, Some(600), 100, true)
+            .unwrap();
+        assert!(!res.migrated);
+        assert_eq!(res.relay_addr.port(), 50020);
+    }
+
+    #[test]
     fn ssrf_blocks_cloud_metadata_and_multicast() {
         let mut shard = AllocShard::new(ShardConfig {
             relay_port_min: 51000,
@@ -1255,7 +1429,7 @@ mod tests {
         })
         .unwrap();
         let t1 = tuple(10001);
-        shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100).unwrap();
+        shard.allocate(t1, "alice", TRANSPORT_UDP, Some(600), 100, false).unwrap();
         // 169.254.169.254 cloud metadata -> 403 Forbidden
         let err = shard
             .create_permission(t1, "alice", &[IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))], 101)

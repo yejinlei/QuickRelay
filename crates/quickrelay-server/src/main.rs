@@ -536,11 +536,24 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
     let metrics_reg = MetricsRegistry::new(cfg.server.instance_id.clone(), cfg.turn.max_allocations as u64);
     let runtime_store = Arc::new(RuntimeConfigStore::from_config(&cfg));
     let runtime_for_stats = Arc::clone(&runtime_store);
+
+    // Normalize the REST control plane: when `[rest] ephemeral_secret` is
+    // unset but `[auth] static_auth_secret` is configured, reuse it so
+    // `POST /api/v1/credentials` can mint TURN credentials with the same
+    // secret the data plane verifies. Same for `realm`.
+    let mut rest_cfg = cfg.rest.clone();
+    if rest_cfg.ephemeral_secret.is_none() {
+        rest_cfg.ephemeral_secret = cfg.auth.static_auth_secret.clone();
+    }
+    if rest_cfg.realm.is_none() {
+        rest_cfg.realm = Some(cfg.auth.realm.clone());
+    }
+
     let cp_state = ControlPlaneState::new(
         cfg.server.instance_id.clone(),
         Arc::clone(&metrics_reg),
         runtime_store,
-        cfg.rest.clone(),
+        rest_cfg,
     );
     // Propagate REST/admin drain requests into the TURN data plane so new
     // Allocate requests are rejected/redirected, not just /readyz flipped.
@@ -619,6 +632,17 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
                 // Project Atomic* snapshot into the prometheus Registry so
                 // /metrics doesn't lag the data plane counters.
                 stats_reg.flush();
+
+                // Aggregate per-user relayed bytes across workers and publish.
+                let mut per_user: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
+                for c in counters.iter() {
+                    let guard = c.relayed_bytes_by_user.lock().unwrap();
+                    for (user, &bytes) in guard.iter() {
+                        *per_user.entry(user.clone()).or_insert(0) += bytes;
+                    }
+                }
+                stats_reg.flush_per_user(&per_user);
             }
         });
 

@@ -15,6 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
 
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+
 use quickrelay_auth::{AuthError, CredentialProvider};
 use quickrelay_core::{
     decode_channel_data, encode_channel_data, is_channel_data, AllocShard, ClientTransport,
@@ -133,6 +136,10 @@ pub struct TurnCounters {
     pub active_permissions: AtomicU64,
     pub active_channels: AtomicU64,
     pub active_tcp_pending: AtomicU64,
+    /// Per-user cumulative relayed bytes, refreshed by the engine at each
+    /// control-plane tick from `AllocShard::user_bytes_snapshot`. Read by the
+    /// metrics registry to publish `relayed_bytes_per_user_total`.
+    pub relayed_bytes_by_user: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 /// Handle to stop or drain a running [`TurnEngine`] from another thread.
@@ -399,6 +406,22 @@ impl TurnEngine {
             self.drain_peer_events(now);
             for event in events.iter() {
                 if event.token() == LISTENER_TOKEN {
+                    #[cfg(target_os = "linux")]
+                    {
+                        // One `recvmmsg` per readiness burst: a client under
+                        // load can queue many datagrams behind a single event.
+                        use quickrelay_transport::batch;
+                        let fd = self.listener.as_raw_fd();
+                        if let Ok(pkts) =
+                            batch::recv_batch_fd(fd, batch::MAX_BATCH_SIZE, recv_buf.len())
+                        {
+                            for p in pkts {
+                                self.handle_client_datagram(&p.data, p.src, now);
+                            }
+                            continue;
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     loop {
                         match self.listener.recv_from(&mut recv_buf) {
                             Ok((n, src)) => {
@@ -446,6 +469,9 @@ impl TurnEngine {
             self.counters
                 .active_allocations
                 .store(self.shard.active_allocations() as u64, Ordering::Relaxed);
+            // Refresh per-user byte totals (one O(N) pass; fine at tick rate).
+            *self.counters.relayed_bytes_by_user.lock().unwrap() =
+                self.shard.user_bytes_snapshot();
         }
         Ok(())
     }
@@ -538,12 +564,10 @@ impl TurnEngine {
                         for peer in peers {
                             self.close_peer_writer(&peer);
                         }
-                        if let Ok((_lifetime, freed)) =
+                        if let Ok((_lifetime, Some(addr))) =
                             self.shard.refresh(tuple, &username, Some(0), now)
                         {
-                            if let Some(addr) = freed {
-                                self.close_relay_socket(addr);
-                            }
+                            self.close_relay_socket(addr);
                         }
                     }
                 }
@@ -700,6 +724,7 @@ impl TurnEngine {
                 self.counters
                     .relayed_bytes_p2c
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                self.shard.note_relayed(relay_addr, payload.len());
             }
         }
     }
@@ -720,6 +745,7 @@ impl TurnEngine {
                 self.counters
                     .relayed_bytes_c2p
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                self.shard.note_relayed(relay_addr, payload.len());
             }
         }
     }
@@ -835,6 +861,7 @@ impl TurnEngine {
                                     if sock.send_to(body, peer).is_ok() {
                                         self.counters.relayed_packets_c2p.fetch_add(1, Ordering::Relaxed);
                                         self.counters.relayed_bytes_c2p.fetch_add(body.len() as u64, Ordering::Relaxed);
+                                        self.shard.note_relayed(relay_addr, body.len());
                                     }
                                 }
                             }
@@ -853,37 +880,41 @@ impl TurnEngine {
                 };
                 let mut req_transport: Option<u8> = None;
                 let mut req_lifetime = None;
+                let mut req_mobility = false;
                 for attr in &msg.attributes {
                     match attr {
                         Attribute::RequestedTransport(proto) => {
                             req_transport = Some(*proto);
                         }
                         Attribute::Lifetime(lt) => req_lifetime = Some(*lt),
+                        Attribute::Mobility => req_mobility = true,
                         _ => {}
                     }
                 }
                 let proto = req_transport.unwrap_or(TRANSPORT_UDP);
                 match self
                     .shard
-                    .allocate(five_tuple, &ctx.username, proto, req_lifetime, now)
+                    .allocate(five_tuple, &ctx.username, proto, req_lifetime, now, req_mobility)
                 {
                     Ok(res) => {
-                        let opened = if proto == TRANSPORT_TCP {
-                            self.open_tcp_relay_listener(res.relay_addr)
-                        } else {
-                            self.open_relay_socket(res.relay_addr)
-                        };
-                        if opened.is_err() {
-                            let _ = self.shard.refresh(five_tuple, &ctx.username, Some(0), now);
-                            self.send_turn_error(
-                                0x0113,
-                                &txid,
-                                five_tuple,
-                                &TurnError::InsufficientCapacity("failed to bind relay socket"),
-                                Some((&ctx.response_key, ctx.algorithm)),
-                            );
-                            self.counters.allocate_errors.fetch_add(1, Ordering::Relaxed);
-                            return;
+                        if !res.migrated {
+                            let opened = if proto == TRANSPORT_TCP {
+                                self.open_tcp_relay_listener(res.relay_addr)
+                            } else {
+                                self.open_relay_socket(res.relay_addr)
+                            };
+                            if opened.is_err() {
+                                let _ = self.shard.refresh(five_tuple, &ctx.username, Some(0), now);
+                                self.send_turn_error(
+                                    0x0113,
+                                    &txid,
+                                    five_tuple,
+                                    &TurnError::InsufficientCapacity("failed to bind relay socket"),
+                                    Some((&ctx.response_key, ctx.algorithm)),
+                                );
+                                self.counters.allocate_errors.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
                         }
                         let attrs = [
                             Attribute::XorRelayedAddress(to_mapped(res.advertised_addr)),
@@ -1092,7 +1123,6 @@ impl TurnEngine {
                                     &TurnError::InsufficientCapacity("peer connector unavailable"),
                                     Some((&ctx.response_key, ctx.algorithm)),
                                 );
-                                return;
                             }
                         }
                         // Success is sent by `drain_peer_events` only after
@@ -1195,58 +1225,92 @@ impl TurnEngine {
         let Some(&(relay_addr, _)) = self.relays_by_token.get(&tok) else {
             return;
         };
-        loop {
-            let recv_res = match self.relays_by_token.get(&tok) {
-                Some((_, sock)) => sock.recv_from(recv_buf),
-                None => break,
+        // Linux: one `recvmmsg` per readiness burst (up to 64 datagrams) so the
+        // syscall count is amortized; other platforms use the single-packet
+        // loop below.
+        #[cfg(target_os = "linux")]
+        {
+            use quickrelay_transport::batch;
+            let Some((_, sock)) = self.relays_by_token.get(&tok) else {
+                return;
             };
-            match recv_res {
-                Ok((n, peer_addr)) => {
-                    match self
-                        .shard
-                        .authorize_peer_to_client(relay_addr, peer_addr, n, now)
-                    {
-                        Ok((five_tuple, Some(ch))) => {
-                            // Zero-allocation ChannelData fast path (peer -> client).
-                            let pad = five_tuple.transport != ClientTransport::Udp;
-                            if let Some(written) =
-                                encode_channel_data(ch, &recv_buf[..n], pad, send_buf)
-                            {
-                                if self.send_to_client(five_tuple, &send_buf[..written]).is_ok() {
-                                    self.counters
-                                        .relayed_packets_p2c
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    self.counters
-                                        .relayed_bytes_p2c
-                                        .fetch_add(n as u64, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Ok((five_tuple, None)) => {
-                            // Data Indication (peer -> client).
-                            let txid = TransactionId::random();
-                            let attrs = [
-                                Attribute::XorPeerAddress(to_mapped(peer_addr)),
-                                Attribute::Data(recv_buf[..n].to_vec()),
-                            ];
-                            if let Ok(wire) = build_response(0x0017, &txid, &attrs, None, false) {
-                                if self.send_to_client(five_tuple, &wire).is_ok() {
-                                    self.counters
-                                        .relayed_packets_p2c
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    self.counters
-                                        .relayed_bytes_p2c
-                                        .fetch_add(n as u64, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
-                        }
+            match batch::recv_batch_fd(sock.as_raw_fd(), batch::MAX_BATCH_SIZE, recv_buf.len()) {
+                Ok(pkts) => {
+                    for p in pkts {
+                        self.handle_relay_datagram(relay_addr, p.src, &p.data, now, send_buf);
+                    }
+                    return;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => return,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            while let Some((_, sock)) = self.relays_by_token.get(&tok) {
+                match sock.recv_from(recv_buf) {
+                    Ok((n, peer_addr)) => {
+                        self.handle_relay_datagram(relay_addr, peer_addr, &recv_buf[..n], now, send_buf);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// Handle one peer datagram read off a relay socket: ChannelData or Data
+    /// Indication back to the owning client.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn handle_relay_datagram(
+        &mut self,
+        relay_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        data: &[u8],
+        now: u64,
+        send_buf: &mut [u8; 65_536],
+    ) {
+        let n = data.len();
+        match self
+            .shard
+            .authorize_peer_to_client(relay_addr, peer_addr, n, now)
+        {
+            Ok((five_tuple, Some(ch))) => {
+                // Zero-allocation ChannelData fast path (peer -> client).
+                let pad = five_tuple.transport != ClientTransport::Udp;
+                if let Some(written) = encode_channel_data(ch, data, pad, send_buf) {
+                    if self.send_to_client(five_tuple, &send_buf[..written]).is_ok() {
+                        self.counters
+                            .relayed_packets_p2c
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .relayed_bytes_p2c
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                        self.shard.note_relayed(relay_addr, n);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+            }
+            Ok((five_tuple, None)) => {
+                // Data Indication (peer -> client).
+                let txid = TransactionId::random();
+                let attrs = [
+                    Attribute::XorPeerAddress(to_mapped(peer_addr)),
+                    Attribute::Data(data.to_vec()),
+                ];
+                if let Ok(wire) = build_response(0x0017, &txid, &attrs, None, false) {
+                    if self.send_to_client(five_tuple, &wire).is_ok() {
+                        self.counters
+                            .relayed_packets_p2c
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .relayed_bytes_p2c
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                        self.shard.note_relayed(relay_addr, n);
+                    }
+                }
+            }
+            Err(_) => {
+                self.counters.dropped_packets.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
