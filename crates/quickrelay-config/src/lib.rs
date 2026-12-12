@@ -105,6 +105,12 @@ pub struct TurnConfig {
     /// Per-allocation bandwidth limit in bytes/sec (0 = unlimited; coturn: `max-bps`).
     #[serde(default)]
     pub max_bps: u64,
+    /// Per-user **aggregate** bandwidth limit in bytes/sec (0 = unlimited).
+    /// Enforced on top of `max_bps`. Critical for N:N mesh where one participant
+    /// opens N-1 relays: without this cap a single user could consume the relay
+    /// pool bandwidth that 50 1:1 pairs would collectively use.
+    #[serde(default)]
+    pub max_bps_per_user_total: u64,
     /// Optional peer instance for `300 Try Alternate` overload/drain redirect.
     #[serde(default)]
     pub alternate_server: Option<SocketAddr>,
@@ -127,6 +133,7 @@ impl Default for TurnConfig {
             max_allocations: default_max_alloc(),
             max_allocations_per_user: default_user_quota(),
             max_bps: 0,
+            max_bps_per_user_total: 0,
             alternate_server: None,
             allow_udp_relay: true,
             allow_tcp_relay: true,

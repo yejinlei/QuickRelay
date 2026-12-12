@@ -56,6 +56,12 @@ pub struct ShardConfig {
     pub max_allocations_per_user: usize,
     /// Per-allocation bandwidth cap in bytes/sec (0 = unlimited).
     pub max_bps_per_alloc: u64,
+    /// Per-user aggregate bandwidth cap in bytes/sec (0 = unlimited).
+    /// Enforced on top of `max_bps_per_alloc` — a user with N allocations still
+    /// cannot exceed this total even if every allocation has headroom.
+    /// Critical for N:N mesh calls where one participant can consume the relay
+    /// pool 50× faster than in a 1:1 call (N-1 downlink paths).
+    pub max_bps_per_user_total: u64,
     /// Optional peer instance to redirect to (`300 Try Alternate`) when full or draining.
     pub alternate_server: Option<SocketAddr>,
     /// Block relaying to link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`) & multicast (SSRF guard).
@@ -75,6 +81,7 @@ impl Default for ShardConfig {
             max_allocations: 5_000,
             max_allocations_per_user: 64,
             max_bps_per_alloc: 0,
+            max_bps_per_user_total: 0,
             alternate_server: None,
             block_metadata_peers: true,
             block_loopback_peers: false,
@@ -180,6 +187,11 @@ pub struct AllocShard {
     data_tuples: HashMap<FiveTuple, u64>,
     by_relay: HashMap<SocketAddr, u64>,
     user_counts: HashMap<String, usize>,
+    /// Per-user aggregate token bucket keyed by username. Shared across all
+    /// allocations of the same authenticated identity; caps total bandwidth
+    /// consumed by one N:N mesh participant. 0-bps bucket auto-created on first
+    /// use when per-user limit is disabled (`max_bps_per_user_total == 0`).
+    user_buckets: HashMap<String, TokenBucket>,
     expiry_heap: BinaryHeap<Reverse<ExpiryEntry>>,
 }
 
@@ -196,6 +208,7 @@ impl AllocShard {
             data_tuples: HashMap::new(),
             by_relay: HashMap::new(),
             user_counts: HashMap::new(),
+            user_buckets: HashMap::new(),
             expiry_heap: BinaryHeap::new(),
         })
     }
@@ -207,6 +220,40 @@ impl AllocShard {
 
     pub fn is_draining(&self) -> bool {
         self.draining
+    }
+
+    /// Get-or-create the per-user aggregate token bucket. Called on every relay
+    /// byte transfer from the data plane. Cheap HashMap lookup; TokenBucket is
+    /// Copy so no allocation on the hot path after creation.
+    fn user_bucket_mut(&mut self, username: &str, now_secs: u64) -> &mut TokenBucket {
+        let cap = self.config.max_bps_per_user_total;
+        self.user_buckets
+            .entry(username.to_owned())
+            .or_insert_with(|| TokenBucket::new(cap, now_secs))
+    }
+
+    /// Combined per-allocation + per-user bandwidth check. Short-circuits
+    /// to the per-allocation check when `max_bps_per_user_total == 0` (zero-op).
+    /// When both limits are set, **both must pass** — two-tier enforcement.
+    fn allow_relay_bytes(
+        &mut self,
+        alloc_id: u64,
+        username: &str,
+        bytes: u64,
+        now_secs: u64,
+    ) -> bool {
+        let alloc = match self.by_id.get_mut(&alloc_id) {
+            Some(a) => a,
+            None => return false,
+        };
+        if !alloc.rate_limiter.allow(bytes, now_secs) {
+            return false;
+        }
+        if self.config.max_bps_per_user_total > 0 {
+            self.user_bucket_mut(username, now_secs).allow(bytes, now_secs)
+        } else {
+            true
+        }
     }
 
     /// Username owning the allocation identified by `tuple`, if any.
@@ -473,25 +520,34 @@ impl AllocShard {
             .by_tuple
             .get(&five_tuple)
             .ok_or(TurnError::AllocationMismatch("no allocation"))?;
-        let alloc = self
-            .by_id
-            .get_mut(&id)
-            .ok_or(TurnError::AllocationMismatch("allocation missing"))?;
-        if alloc.expires_at <= now_secs {
+        let (username, expires_at, relay_addr, peer_ip) = {
+            let alloc = self
+                .by_id
+                .get(&id)
+                .ok_or(TurnError::AllocationMismatch("allocation missing"))?;
+            (
+                alloc.username.clone(),
+                alloc.expires_at,
+                alloc.relay_addr,
+                peer_addr.ip(),
+            )
+        };
+        if expires_at <= now_secs {
             return Err(TurnError::AllocationMismatch("allocation expired"));
         }
-        let perm_ok = alloc
-            .permissions
-            .get(&peer_addr.ip())
+        let perm_ok = self
+            .by_id
+            .get(&id)
+            .and_then(|a| a.permissions.get(&peer_ip))
             .map(|&exp| exp > now_secs)
             .unwrap_or(false);
         if !perm_ok {
             return Err(TurnError::Forbidden("no permission for peer"));
         }
-        if !alloc.rate_limiter.allow(payload_len as u64, now_secs) {
+        if !self.allow_relay_bytes(id, &username, payload_len as u64, now_secs) {
             return Err(TurnError::RateLimited);
         }
-        Ok(alloc.relay_addr)
+        Ok(relay_addr)
     }
 
     /// RFC 6062 §5.2: register an outgoing Connect attempt. The CONNECTION-ID
@@ -707,7 +763,7 @@ impl AllocShard {
             .client_data
     }
 
-    /// Apply the per-allocation token bucket to raw TCP payload.
+    /// Apply combined per-allocation + per-user bandwidth limit to raw TCP payload.
     pub fn allow_tcp_payload(
         &mut self,
         relay_addr: SocketAddr,
@@ -717,10 +773,10 @@ impl AllocShard {
         let Some(&id) = self.by_relay.get(&relay_addr) else {
             return false;
         };
-        let Some(alloc) = self.by_id.get_mut(&id) else {
+        let Some(username) = self.by_id.get(&id).map(|a| a.username.clone()) else {
             return false;
         };
-        alloc.expires_at > now_secs && alloc.rate_limiter.allow(len as u64, now_secs)
+        self.allow_relay_bytes(id, &username, len as u64, now_secs)
     }
 
     /// Resolve the control 5-tuple and peer for a CONNECTION-ID.
@@ -985,6 +1041,10 @@ impl AllocShard {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
                 self.user_counts.remove(&alloc.username);
+                // Release the per-user token bucket too so long-expired users
+                // don't accumulate empty HashMap entries. TokenBucket is Copy
+                // so this is a cheap HashMap::remove.
+                self.user_buckets.remove(&alloc.username);
             }
         }
         Some(alloc.relay_addr)

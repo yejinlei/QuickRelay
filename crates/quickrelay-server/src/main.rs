@@ -489,6 +489,10 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
         max_allocations: max_alloc_per_worker,
         max_allocations_per_user: max_user_per_worker,
         max_bps_per_alloc: cfg.turn.max_bps,
+        // Per-user total cap is applied as-is (no split across workers —
+        // the cap is meant to bound one human identity regardless of how many
+        // workers their allocations land on).
+        max_bps_per_user_total: cfg.turn.max_bps_per_user_total,
         alternate_server: cfg.turn.alternate_server,
         ..ShardConfig::default()
     };
