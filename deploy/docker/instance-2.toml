@@ -16,6 +16,10 @@ max_port = 57000
 peer_relay_ranges = [[49152, 53000]]
 max_allocations = 5000
 max_allocations_per_user = 64
+# per Allocation cap; 0 = unlimited
+max_bps = 0
+# per-user aggregate cap (N:N mesh protection); 0 = unlimited
+# max_bps_per_user_total = 125_000_000
 alternate_server = "127.0.0.1:3478"
 
 [auth]

@@ -24,7 +24,7 @@ max_bps = 0                        # coturn: max-bps (0 = unlimited) — per-all
 # consume the relay pool bandwidth that 50 1:1 pairs would collectively use.
 # Example values: 25_000_000 (25 Mbps / user), 125_000_000 (100 Mbps / user).
 # max_bps_per_user_total = 125_000_000
-# alternate_server = "192.168.0.11:3478"  # 300 Try Alternate redirect on overload/drain
+# alternate_server = "192.168.0.11:3478"  # cluster peer addr; 300 Try Alternate on ALL overload scenarios (instance full, per-user quota, port pool exhausted, drain)
 allow_udp_relay = true
 allow_tcp_relay = true
 
