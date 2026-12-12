@@ -312,6 +312,9 @@ impl AllocShard {
         if self.config.max_allocations_per_user > 0
             && user_count >= self.config.max_allocations_per_user
         {
+            if let Some(alt) = self.config.alternate_server {
+                return Err(TurnError::TryAlternate(alt));
+            }
             return Err(TurnError::AllocationQuotaReached);
         }
 
@@ -1162,6 +1165,47 @@ mod tests {
         assert_eq!(
             shard.allocate(tuple(10003), "carol", TRANSPORT_UDP, Some(600), 103),
             Err(TurnError::TryAlternate(alt))
+        );
+    }
+
+    #[test]
+    fn try_alternate_on_per_user_quota() {
+        let alt = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 0, 11), 3478));
+        let mut shard = AllocShard::new(ShardConfig {
+            relay_port_min: 50000,
+            relay_port_max: 50010,
+            max_allocations_per_user: 2,
+            alternate_server: Some(alt),
+            ..ShardConfig::default()
+        })
+        .unwrap();
+
+        // One user takes 2 allocations from different 5-tuples
+        shard.allocate(tuple(10001), "alice", TRANSPORT_UDP, Some(600), 100).unwrap();
+        shard.allocate(tuple(10002), "alice", TRANSPORT_UDP, Some(600), 101).unwrap();
+
+        // Third allocation from same user → quota hit → TryAlternate
+        assert_eq!(
+            shard.allocate(tuple(10003), "alice", TRANSPORT_UDP, Some(600), 102),
+            Err(TurnError::TryAlternate(alt))
+        );
+
+        // Different user is fine
+        shard.allocate(tuple(10004), "bob", TRANSPORT_UDP, Some(600), 103).unwrap();
+
+        // Without alternate_server, quota hit returns AllocationQuotaReached
+        let mut shard_no_alt = AllocShard::new(ShardConfig {
+            relay_port_min: 50020,
+            relay_port_max: 50030,
+            max_allocations_per_user: 1,
+            alternate_server: None,
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        shard_no_alt.allocate(tuple(10010), "eve", TRANSPORT_UDP, Some(600), 100).unwrap();
+        assert_eq!(
+            shard_no_alt.allocate(tuple(10011), "eve", TRANSPORT_UDP, Some(600), 101),
+            Err(TurnError::AllocationQuotaReached)
         );
     }
 
