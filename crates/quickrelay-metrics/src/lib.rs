@@ -1,7 +1,9 @@
 //! # quickrelay-metrics
 //!
 //! Control-plane HTTP server (`axum` on `tokio`):
-//! - `GET /metrics` (Prometheus text exposition with `instance_id` label)
+//! - `GET /metrics` (Prometheus text exposition with `instance` label, backed by
+//!   the `prometheus` crate so TYPE/HELP are emitted automatically and histograms
+//!   include `_sum` / `_count` / `_bucket`)
 //! - `GET /healthz` (process liveness)
 //! - `GET /readyz` (worker liveness + capacity + graceful drain check)
 //! - `GET /api/v1/config`, `PATCH /api/v1/config/:key`, `DELETE /api/v1/config/:key`
@@ -18,14 +20,42 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::{get, patch, post};
 use axum::Router;
 
+use prometheus::{
+    CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
+};
+
 use quickrelay_auth::{constant_time_eq, hmac_sha256};
 use quickrelay_config::{RestConfig, RuntimeConfigError, RuntimeConfigStore};
 
-/// Shared lock-free metrics snapshot read by `/metrics` and `/readyz`.
-#[derive(Debug, Default)]
+const INSTANCE_LABEL: &str = "instance";
+
+// --------------------------------------------------------------------------
+// MetricsRegistry
+// --------------------------------------------------------------------------
+
+/// Shared lock-free metrics snapshot.
+///
+/// Two-layer design:
+/// 1. **Atomic* inputs** — written by TurnEngine (single-threaded mio, no lock
+///    needed) and by the main.rs tick that aggregates per-worker counters.
+/// 2. **prometheus Registry** — populated every ~1 second by [`MetricsRegistry::flush`],
+///    called from the background tick task that runs alongside axum.
+///
+/// Gauges are set directly from current values. Counters are delta-flushed:
+/// we remember the previous snapshot (`prev_counters`) and call `inc_by(delta)`.
+/// Histograms have no tick input — the data plane calls [`MetricsRegistry::observe_relay_payload`]
+/// at packet-transit time.
 pub struct MetricsRegistry {
+    // --- gauge inputs (can go up or down) ---
     pub active_allocations: AtomicU64,
     pub max_allocations: AtomicU64,
+    pub workers_healthy: AtomicBool,
+    pub draining: AtomicBool,
+    pub active_permissions: AtomicU64,
+    pub active_channels: AtomicU64,
+    pub active_tcp_pending: AtomicU64,
+
+    // --- counter inputs (monotonically increasing) ---
     pub allocate_requests: AtomicU64,
     pub allocate_errors: AtomicU64,
     pub relayed_packets_c2p: AtomicU64,
@@ -34,27 +64,347 @@ pub struct MetricsRegistry {
     pub relayed_bytes_p2c: AtomicU64,
     pub dropped_packets: AtomicU64,
     pub config_changes_total: AtomicU64,
-    pub workers_healthy: AtomicBool,
-    pub draining: AtomicBool,
     pub permission_create_requests: AtomicU64,
     pub channel_bind_requests: AtomicU64,
     pub connect_requests: AtomicU64,
     pub connection_bind_requests: AtomicU64,
-    pub active_permissions: AtomicU64,
-    pub active_channels: AtomicU64,
-    pub active_tcp_pending: AtomicU64,
+
+    // --- prometheus side (fixed at construction) ---
+    instance: String,
+    registry: Registry,
+
+    gauge_active_allocations: GaugeVec,
+    gauge_active_permissions: GaugeVec,
+    gauge_active_channels: GaugeVec,
+    gauge_active_tcp_pending: GaugeVec,
+    gauge_max_allocations: GaugeVec,
+    gauge_workers_healthy: GaugeVec,
+    gauge_draining: GaugeVec,
+
+    counter_allocate_requests: CounterVec,
+    counter_allocate_errors: CounterVec,
+    counter_relayed_packets_c2p: CounterVec,
+    counter_relayed_packets_p2c: CounterVec,
+    counter_relayed_bytes_c2p: CounterVec,
+    counter_relayed_bytes_p2c: CounterVec,
+    counter_dropped_packets: CounterVec,
+    counter_config_changes_total: CounterVec,
+    counter_permission_create_requests: CounterVec,
+    counter_channel_bind_requests: CounterVec,
+    counter_connect_requests: CounterVec,
+    counter_connection_bind_requests: CounterVec,
+
+    histogram_relay_payload_size: HistogramVec,
+
+    // --- delta-flush bookkeeping ---
+    // Order mirrors the `C_FIELDS` array below for a single loop.
+    prev_counters: Mutex<Vec<u64>>,
+}
+
+// Counters that use delta-flush. Keeping this in one array means flush()
+// stays O(N) not O(N²).
+const C_FIELDS: &[&str] = &[
+    "allocate_requests",
+    "allocate_errors",
+    "permission_create_requests",
+    "channel_bind_requests",
+    "connect_requests",
+    "connection_bind_requests",
+    "relayed_packets_c2p",
+    "relayed_packets_p2c",
+    "relayed_bytes_c2p",
+    "relayed_bytes_p2c",
+    "dropped_packets",
+    "config_changes_total",
+];
+
+impl std::fmt::Debug for MetricsRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsRegistry").finish_non_exhaustive()
+    }
 }
 
 impl MetricsRegistry {
-    pub fn new(max_allocations: u64) -> Self {
-        Self {
+    pub fn new(instance_id: impl Into<String>, max_allocations: u64) -> Arc<Self> {
+        let instance = instance_id.into();
+        let registry = Registry::new();
+        // GaugeVec::new(Opts, &[&str]) takes label names as the 2nd argument —
+        // we don't need .variable_label() on Opts too (that's a separate API
+        // that accepts Into<Vec<String>> and duplicates this work).
+        let label_names: [&str; 1] = [INSTANCE_LABEL];
+
+        macro_rules! g {
+            ($name:literal, $help:expr) => {{
+                let g = GaugeVec::new(Opts::new($name, $help), &label_names).expect("gauge");
+                registry.register(Box::new(g.clone())).unwrap();
+                g
+            }};
+        }
+        macro_rules! c {
+            ($name:literal, $help:expr) => {{
+                let c = CounterVec::new(Opts::new($name, $help), &label_names).expect("counter");
+                registry.register(Box::new(c.clone())).unwrap();
+                c
+            }};
+        }
+
+        let gauge_active_allocations = g!(
+            "quickrelay_active_allocations",
+            "Current number of live TURN allocations across all workers."
+        );
+        let gauge_active_permissions = g!(
+            "quickrelay_active_permissions",
+            "Total active CreatePermission entries across all allocations."
+        );
+        let gauge_active_channels = g!(
+            "quickrelay_active_channels",
+            "Total bound channel numbers (RFC 8656 §12) across all allocations."
+        );
+        let gauge_active_tcp_pending = g!(
+            "quickrelay_active_tcp_pending",
+            "RFC 6062 peer TCP connections that have not yet sent ConnectionBind."
+        );
+        let gauge_max_allocations = g!(
+            "quickrelay_max_allocations",
+            "Configured hard cap on simultaneous allocations per instance."
+        );
+        let gauge_workers_healthy = g!(
+            "quickrelay_workers_healthy",
+            "1 when all data-plane workers are alive, 0 otherwise."
+        );
+        let gauge_draining = g!(
+            "quickrelay_draining",
+            "1 when the instance is in graceful-drain mode (rejecting new Allocate)."
+        );
+
+        let counter_allocate_requests =
+            c!("quickrelay_allocate_requests_total", "All incoming Allocate requests.");
+        let counter_allocate_errors =
+            c!("quickrelay_allocate_errors_total", "Allocate requests rejected by policy or capacity.");
+        let counter_relayed_packets_c2p = c!(
+            "quickrelay_relayed_packets_c2p_total",
+            "Client→peer relayed packet count (UDP + RFC 6062 raw TCP)."
+        );
+        let counter_relayed_packets_p2c = c!(
+            "quickrelay_relayed_packets_p2c_total",
+            "Peer→client relayed packet count (UDP + RFC 6062 raw TCP)."
+        );
+        let counter_relayed_bytes_c2p =
+            c!("quickrelay_relayed_bytes_c2p_total", "Client→peer relayed payload bytes.");
+        let counter_relayed_bytes_p2c =
+            c!("quickrelay_relayed_bytes_p2c_total", "Peer→client relayed payload bytes.");
+        let counter_dropped_packets =
+            c!("quickrelay_dropped_packets_total", "Packets dropped (rate limit, port pool, full socket).");
+        let counter_config_changes_total = c!(
+            "quickrelay_config_changes_total",
+            "Runtime config PATCH/ACL/drain changes applied via REST."
+        );
+        let counter_permission_create_requests = c!(
+            "quickrelay_permission_create_requests_total",
+            "Successful CreatePermission requests."
+        );
+        let counter_channel_bind_requests =
+            c!("quickrelay_channel_bind_requests_total", "Successful ChannelBind requests.");
+        let counter_connect_requests =
+            c!("quickrelay_connect_requests_total", "Successful RFC 6062 Connect requests.");
+        let counter_connection_bind_requests = c!(
+            "quickrelay_connection_bind_requests_total",
+            "Successful RFC 6062 ConnectionBind requests."
+        );
+
+        let histogram_relay_payload_size = HistogramVec::new(
+            HistogramOpts::new(
+                "quickrelay_relay_payload_size_bytes",
+                "Per-packet/payload size distribution on the relay path.",
+            )
+            .buckets(vec![
+                64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0,
+            ]),
+            &label_names,
+        )
+        .expect("histogram");
+        registry.register(Box::new(histogram_relay_payload_size.clone())).unwrap();
+
+        let prev = vec![0u64; C_FIELDS.len()];
+
+        Arc::new(Self {
+            active_allocations: AtomicU64::default(),
             max_allocations: AtomicU64::new(max_allocations),
             workers_healthy: AtomicBool::new(true),
-            draining: AtomicBool::new(false),
-            ..Self::default()
+            draining: AtomicBool::default(),
+            active_permissions: AtomicU64::default(),
+            active_channels: AtomicU64::default(),
+            active_tcp_pending: AtomicU64::default(),
+            allocate_requests: AtomicU64::default(),
+            allocate_errors: AtomicU64::default(),
+            relayed_packets_c2p: AtomicU64::default(),
+            relayed_packets_p2c: AtomicU64::default(),
+            relayed_bytes_c2p: AtomicU64::default(),
+            relayed_bytes_p2c: AtomicU64::default(),
+            dropped_packets: AtomicU64::default(),
+            config_changes_total: AtomicU64::default(),
+            permission_create_requests: AtomicU64::default(),
+            channel_bind_requests: AtomicU64::default(),
+            connect_requests: AtomicU64::default(),
+            connection_bind_requests: AtomicU64::default(),
+            instance,
+            registry,
+            gauge_active_allocations,
+            gauge_active_permissions,
+            gauge_active_channels,
+            gauge_active_tcp_pending,
+            gauge_max_allocations,
+            gauge_workers_healthy,
+            gauge_draining,
+            counter_allocate_requests,
+            counter_allocate_errors,
+            counter_relayed_packets_c2p,
+            counter_relayed_packets_p2c,
+            counter_relayed_bytes_c2p,
+            counter_relayed_bytes_p2c,
+            counter_dropped_packets,
+            counter_config_changes_total,
+            counter_permission_create_requests,
+            counter_channel_bind_requests,
+            counter_connect_requests,
+            counter_connection_bind_requests,
+            histogram_relay_payload_size,
+            prev_counters: Mutex::new(prev),
+        })
+    }
+
+    // ---- flush helpers ----
+
+    /// Label *values* slice (not `(key, value)` pairs) — prometheus's
+    /// `get_metric_with_label_values` takes values only, ordered by the
+    /// label names declared at metric construction time.
+    fn label_values(&self) -> [&str; 1] {
+        [self.instance.as_str()]
+    }
+
+    /// Set every gauge from its Atomic source.
+    fn flush_gauges(&self) {
+        let l = self.label_values();
+        macro_rules! gset {
+            ($g:expr, $v:expr) => {{
+                if let Ok(g) = $g.get_metric_with_label_values(&l) {
+                    g.set($v);
+                }
+            }};
+        }
+        gset!(self.gauge_active_allocations, self.active_allocations.load(Ordering::Relaxed) as f64);
+        gset!(self.gauge_active_permissions, self.active_permissions.load(Ordering::Relaxed) as f64);
+        gset!(self.gauge_active_channels, self.active_channels.load(Ordering::Relaxed) as f64);
+        gset!(self.gauge_active_tcp_pending, self.active_tcp_pending.load(Ordering::Relaxed) as f64);
+        gset!(self.gauge_max_allocations, self.max_allocations.load(Ordering::Relaxed) as f64);
+        gset!(
+            self.gauge_workers_healthy,
+            if self.workers_healthy.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            }
+        );
+        gset!(
+            self.gauge_draining,
+            if self.draining.load(Ordering::Relaxed) {
+                1.0
+            } else {
+                0.0
+            }
+        );
+    }
+
+    /// Delta-flush all counters. We remember the last flushed total so that
+    /// restart-safe (non-atomic) resets don't produce bogus negative deltas —
+    /// `saturating_sub` handles the rare case where a worker's AtomicU64
+    /// gets reset by a restart.
+    fn flush_counters(&self) {
+        let l = self.label_values();
+        macro_rules! read {
+            ($src:ident) => {
+                self.$src.load(Ordering::Relaxed)
+            };
+        }
+        // Counter source order must match C_FIELDS (both are 12 items).
+        let totals: [u64; 12] = [
+            read!(allocate_requests),
+            read!(allocate_errors),
+            read!(permission_create_requests),
+            read!(channel_bind_requests),
+            read!(connect_requests),
+            read!(connection_bind_requests),
+            read!(relayed_packets_c2p),
+            read!(relayed_packets_p2c),
+            read!(relayed_bytes_c2p),
+            read!(relayed_bytes_p2c),
+            read!(dropped_packets),
+            read!(config_changes_total),
+        ];
+        macro_rules! c_vecs {
+            () => {{
+                [
+                    &self.counter_allocate_requests,
+                    &self.counter_allocate_errors,
+                    &self.counter_permission_create_requests,
+                    &self.counter_channel_bind_requests,
+                    &self.counter_connect_requests,
+                    &self.counter_connection_bind_requests,
+                    &self.counter_relayed_packets_c2p,
+                    &self.counter_relayed_packets_p2c,
+                    &self.counter_relayed_bytes_c2p,
+                    &self.counter_relayed_bytes_p2c,
+                    &self.counter_dropped_packets,
+                    &self.counter_config_changes_total,
+                ]
+            }};
+        }
+
+        let mut prev = self.prev_counters.lock().unwrap();
+        let vecs = c_vecs!();
+        for i in 0..totals.len() {
+            let prev_total = prev[i];
+            let delta = totals[i].saturating_sub(prev_total);
+            if let Ok(c) = vecs[i].get_metric_with_label_values(&l) {
+                if delta > 0 {
+                    c.inc_by(delta as f64);
+                }
+            }
+            prev[i] = totals[i];
         }
     }
+
+    /// Called every ~1 s from the control-plane background tick.
+    pub fn flush(&self) {
+        self.flush_gauges();
+        self.flush_counters();
+    }
+
+    /// Called by the data plane whenever a relayed payload goes through.
+    pub fn observe_relay_payload(&self, bytes: usize) {
+        let l = self.label_values();
+        if let Ok(h) = self.histogram_relay_payload_size.get_metric_with_label_values(&l) {
+            h.observe(bytes as f64);
+        }
+    }
+
+    /// Encode the prometheus Registry into text exposition format.
+    pub fn render(&self) -> String {
+        let encoder = TextEncoder::new();
+        let metric_families = self.registry.gather();
+        let mut buf = Vec::new();
+        encoder.encode(&metric_families, &mut buf).unwrap();
+        let mut s = String::from_utf8_lossy(&buf).into_owned();
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    }
 }
+
+// --------------------------------------------------------------------------
+// Control plane state & handlers
+// --------------------------------------------------------------------------
 
 /// Dynamic IP access control list (in-memory only, updated via `/api/v1/acl`).
 #[derive(Debug, Clone, Default)]
@@ -64,7 +414,6 @@ pub struct AccessPolicy {
 }
 
 impl AccessPolicy {
-    /// Returns `true` if `client_ip` is permitted by the allow/deny lists.
     pub fn is_allowed(&self, client_ip: &str) -> bool {
         if self.deny.iter().any(|d| d == client_ip) {
             return false;
@@ -83,11 +432,7 @@ pub struct ControlPlaneState {
     pub runtime_config: Arc<RuntimeConfigStore>,
     pub rest_config: RestConfig,
     pub access_policy: RwLock<AccessPolicy>,
-    /// Seen HMAC signatures `(sig -> expiry_secs)` to reject replays with 403.
     seen_signatures: Mutex<HashMap<String, u64>>,
-    /// Optional hook that propagates drain state to the data plane (TURN engine).
-    /// Without this, `POST /api/v1/drain` only flips `/readyz` and new Allocate
-    /// requests would keep being admitted.
     drain_hook: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
 }
 
@@ -109,8 +454,6 @@ impl ControlPlaneState {
         })
     }
 
-    /// Install the data-plane drain bridge. The hook is invoked whenever
-    /// `POST /api/v1/drain` changes the desired drain state.
     pub fn set_drain_hook<F>(&self, hook: F)
     where
         F: Fn(bool) + Send + Sync + 'static,
@@ -118,10 +461,6 @@ impl ControlPlaneState {
         *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
-    /// Dual authentication check (architecture.md §9.5 / YEJ-153):
-    /// - Missing required credential -> `401 Unauthorized`
-    /// - Wrong token, bad HMAC signature, clock skew, or replayed request -> `403 Forbidden`
-    /// - When both Bearer and HMAC are configured, BOTH must pass (Bearer checked first).
     fn check_rest_auth(
         &self,
         headers: &HeaderMap,
@@ -166,7 +505,6 @@ impl ControlPlaneState {
                 return Err(StatusCode::FORBIDDEN);
             }
 
-            // Anti-replay check
             let mut seen = self.seen_signatures.lock().unwrap();
             seen.retain(|_, exp| *exp >= now_secs);
             if seen.contains_key(sig_hex) {
@@ -223,58 +561,10 @@ async fn readyz(State(st): State<Arc<ControlPlaneState>>) -> impl IntoResponse {
 }
 
 async fn metrics(State(st): State<Arc<ControlPlaneState>>) -> impl IntoResponse {
-    let id = &st.instance_id;
-    let m = &st.metrics;
-    let body = format!(
-        "# TYPE quickrelay_active_allocations gauge\n\
-         quickrelay_active_allocations{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_active_permissions gauge\n\
-         quickrelay_active_permissions{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_active_channels gauge\n\
-         quickrelay_active_channels{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_active_tcp_pending gauge\n\
-         quickrelay_active_tcp_pending{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_allocate_requests_total counter\n\
-         quickrelay_allocate_requests_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_allocate_errors_total counter\n\
-         quickrelay_allocate_errors_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_permission_create_requests_total counter\n\
-         quickrelay_permission_create_requests_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_channel_bind_requests_total counter\n\
-         quickrelay_channel_bind_requests_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_connect_requests_total counter\n\
-         quickrelay_connect_requests_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_connection_bind_requests_total counter\n\
-         quickrelay_connection_bind_requests_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_relayed_packets_c2p_total counter\n\
-         quickrelay_relayed_packets_c2p_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_relayed_packets_p2c_total counter\n\
-         quickrelay_relayed_packets_p2c_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_relayed_bytes_c2p_total counter\n\
-         quickrelay_relayed_bytes_c2p_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_relayed_bytes_p2c_total counter\n\
-         quickrelay_relayed_bytes_p2c_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_dropped_packets_total counter\n\
-         quickrelay_dropped_packets_total{{instance=\"{id}\"}} {}\n\
-         # TYPE quickrelay_config_changes_total counter\n\
-         quickrelay_config_changes_total{{instance=\"{id}\"}} {}\n",
-        m.active_allocations.load(Ordering::Relaxed),
-        m.active_permissions.load(Ordering::Relaxed),
-        m.active_channels.load(Ordering::Relaxed),
-        m.active_tcp_pending.load(Ordering::Relaxed),
-        m.allocate_requests.load(Ordering::Relaxed),
-        m.allocate_errors.load(Ordering::Relaxed),
-        m.permission_create_requests.load(Ordering::Relaxed),
-        m.channel_bind_requests.load(Ordering::Relaxed),
-        m.connect_requests.load(Ordering::Relaxed),
-        m.connection_bind_requests.load(Ordering::Relaxed),
-        m.relayed_packets_c2p.load(Ordering::Relaxed),
-        m.relayed_packets_p2c.load(Ordering::Relaxed),
-        m.relayed_bytes_c2p.load(Ordering::Relaxed),
-        m.relayed_bytes_p2c.load(Ordering::Relaxed),
-        m.dropped_packets.load(Ordering::Relaxed),
-        m.config_changes_total.load(Ordering::Relaxed),
-    );
+    // Always flush before rendering so /metrics is consistent with Atomic
+    // counters even if the background tick is a fraction behind.
+    st.metrics.flush();
+    let body = st.metrics.render();
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
@@ -348,11 +638,7 @@ async fn get_acl(
     let acl = st.access_policy.read().unwrap().clone();
     (
         StatusCode::OK,
-        format!(
-            "allow={}\ndeny={}\n",
-            acl.allow.join(","),
-            acl.deny.join(",")
-        ),
+        format!("allow={}\ndeny={}\n", acl.allow.join(","), acl.deny.join(",")),
     )
 }
 
@@ -364,7 +650,6 @@ async fn post_acl(
     if let Err(code) = st.check_rest_auth(&headers, "POST", "/api/v1/acl", &body, unix_now()) {
         return (code, "auth failed\n".to_owned());
     }
-    // Lightweight parser accepting either `allow=ip1,ip2;deny=ip3` or JSON `{"allow":[...],"deny":[...]}`
     let mut allow = Vec::new();
     let mut deny = Vec::new();
     if let Some(a_idx) = body.find("\"allow\"") {
@@ -410,10 +695,7 @@ async fn post_drain(
         hook(enable);
     }
     st.metrics.config_changes_total.fetch_add(1, Ordering::Relaxed);
-    (
-        StatusCode::OK,
-        format!("draining={enable}\n"),
-    )
+    (StatusCode::OK, format!("draining={enable}\n"))
 }
 
 async fn post_perf_run(
@@ -451,6 +733,10 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,14 +754,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_are_flushed_to_prometheus_text_format() {
+        let metrics = MetricsRegistry::new("test-1", 100);
+        metrics.active_allocations.store(7, Ordering::Relaxed);
+        metrics.allocate_requests.store(10, Ordering::Relaxed);
+        metrics.allocate_errors.store(1, Ordering::Relaxed);
+        // Observe at least one sample so the histogram family isn't skipped
+        // by TextEncoder (prometheus 0.13 omits metric families with zero samples).
+        metrics.observe_relay_payload(500);
+        metrics.flush();
+
+        let out = metrics.render();
+        // prometheus TextEncoder writes HELP/TYPE then the sample line.
+        assert!(out.contains("# HELP quickrelay_active_allocations"), "missing HELP");
+        assert!(out.contains("# TYPE quickrelay_active_allocations gauge"), "missing TYPE");
+        assert!(out.contains("quickrelay_active_allocations{instance=\"test-1\"} 7"), "wrong gauge value");
+        assert!(out.contains("quickrelay_allocate_requests_total{instance=\"test-1\"} 10"), "wrong counter");
+        assert!(out.contains("# HELP quickrelay_relay_payload_size_bytes"), "histogram missing");
+    }
+
+    #[tokio::test]
+    async fn metrics_histogram_observations_show_up_in_render() {
+        let metrics = MetricsRegistry::new("hist-test", 100);
+        for _ in 0..5 {
+            metrics.observe_relay_payload(500);
+        }
+        metrics.flush();
+        let out = metrics.render();
+        assert!(out.contains("quickrelay_relay_payload_size_bytes_count{instance=\"hist-test\"} 5"));
+        assert!(out.contains("quickrelay_relay_payload_size_bytes_sum{instance=\"hist-test\"} 2500"));
+    }
+
+    #[tokio::test]
+    async fn delta_flush_handles_restart_safe_resets() {
+        let metrics = MetricsRegistry::new("delta-test", 100);
+        metrics.allocate_requests.store(50, Ordering::Relaxed);
+        metrics.flush();
+        // A worker reset its counter.
+        metrics.allocate_requests.store(5, Ordering::Relaxed);
+        metrics.flush();
+        // Counter should not go backwards — saturating_sub means we don't decrement.
+        let out = metrics.render();
+        assert!(out.contains("quickrelay_allocate_requests_total{instance=\"delta-test\"} 50"), "prev=50, reset to 5 => saturating_sub(5, 50)=0 => counter stays 50");
+    }
+
+    #[tokio::test]
     async fn drain_endpoint_invokes_the_data_plane_hook() {
         let cfg = QuickRelayConfig::default();
         let runtime = Arc::new(RuntimeConfigStore::from_config(&cfg));
-        let metrics = Arc::new(MetricsRegistry::new(5000));
-        let rest = RestConfig {
-            enabled: true,
-            ..RestConfig::default()
-        };
+        let metrics = MetricsRegistry::new("relay-1", 5000);
+        let rest = RestConfig { enabled: true, ..RestConfig::default() };
         let state = ControlPlaneState::new("relay-1", metrics, runtime, rest);
         let observed = Arc::new(AtomicBool::new(false));
         let observed_hook = Arc::clone(&observed);
@@ -501,7 +829,7 @@ mod tests {
     async fn health_ready_metrics_and_dual_auth_rest() {
         let cfg = QuickRelayConfig::default();
         let runtime = Arc::new(RuntimeConfigStore::from_config(&cfg));
-        let metrics = Arc::new(MetricsRegistry::new(5000));
+        let metrics = MetricsRegistry::new("relay-1", 5000);
         metrics.active_allocations.store(42, Ordering::Relaxed);
 
         let rest = RestConfig {
@@ -514,150 +842,92 @@ mod tests {
         let state = ControlPlaneState::new("relay-1", Arc::clone(&metrics), runtime, rest);
         let app = build_router(state);
 
-        // /healthz -> 200
-        let r = app
-            .clone()
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // /readyz -> 200, then 503 when draining
-        let r = app
-            .clone()
-            .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         metrics.draining.store(true, Ordering::Relaxed);
-        let r = app
-            .clone()
-            .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // /metrics -> 200 with instance label
-        let r = app
-            .clone()
-            .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
         // REST without credentials -> 401
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/config")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(Request::builder().uri("/api/v1/config").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 
         // REST with valid Bearer + valid HMAC -> 200
         let now = unix_now();
         let sig = sign("sec-456", "PATCH", "/api/v1/config/max_bps", now, "2000000");
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri("/api/v1/config/max_bps")
-                    .header("authorization", "Bearer tok-123")
-                    .header("x-qr-timestamp", now.to_string())
-                    .header("x-qr-signature", sig.clone())
-                    .body(Body::from("2000000"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/v1/config/max_bps")
+                .header("authorization", "Bearer tok-123")
+                .header("x-qr-timestamp", now.to_string())
+                .header("x-qr-signature", sig.clone())
+                .body(Body::from("2000000"))
+                .unwrap(),
+        ).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // Replay of exact same HMAC request -> 403 Forbidden
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri("/api/v1/config/max_bps")
-                    .header("authorization", "Bearer tok-123")
-                    .header("x-qr-timestamp", now.to_string())
-                    .header("x-qr-signature", sig)
-                    .body(Body::from("2000000"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/v1/config/max_bps")
+                .header("authorization", "Bearer tok-123")
+                .header("x-qr-timestamp", now.to_string())
+                .header("x-qr-signature", sig)
+                .body(Body::from("2000000"))
+                .unwrap(),
+        ).await.unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
-        // DELETE credential key -> 409 Conflict
         let sig_del = sign("sec-456", "DELETE", "/api/v1/config/temp_credentials", now, "");
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/v1/config/temp_credentials")
-                    .header("authorization", "Bearer tok-123")
-                    .header("x-qr-timestamp", now.to_string())
-                    .header("x-qr-signature", sig_del)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/config/temp_credentials")
+                .header("authorization", "Bearer tok-123")
+                .header("x-qr-timestamp", now.to_string())
+                .header("x-qr-signature", sig_del)
+                .body(Body::empty())
+                .unwrap(),
+        ).await.unwrap();
         assert_eq!(r.status(), StatusCode::CONFLICT);
 
-        // GET /admin -> 200 HTML
-        let r = app
-            .clone()
-            .oneshot(Request::builder().uri("/admin").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(Request::builder().uri("/admin").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // POST /api/v1/acl -> updates IP allow/deny list
         let acl_body = r#"{"allow":["192.168.0.10"],"deny":["10.0.0.99"]}"#;
         let sig_acl = sign("sec-456", "POST", "/api/v1/acl", now, acl_body);
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/acl")
-                    .header("authorization", "Bearer tok-123")
-                    .header("x-qr-timestamp", now.to_string())
-                    .header("x-qr-signature", sig_acl)
-                    .body(Body::from(acl_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/acl")
+                .header("authorization", "Bearer tok-123")
+                .header("x-qr-timestamp", now.to_string())
+                .header("x-qr-signature", sig_acl)
+                .body(Body::from(acl_body))
+                .unwrap(),
+        ).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // POST /api/v1/perf/run -> 200 self-test JSON
         let sig_perf = sign("sec-456", "POST", "/api/v1/perf/run", now, "50");
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/perf/run")
-                    .header("authorization", "Bearer tok-123")
-                    .header("x-qr-timestamp", now.to_string())
-                    .header("x-qr-signature", sig_perf)
-                    .body(Body::from("50"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/perf/run")
+                .header("authorization", "Bearer tok-123")
+                .header("x-qr-timestamp", now.to_string())
+                .header("x-qr-signature", sig_perf)
+                .body(Body::from("50"))
+                .unwrap(),
+        ).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
-        // AccessPolicy unit check
         let policy = AccessPolicy {
             allow: vec!["192.168.0.10".into()],
             deny: vec!["10.0.0.99".into()],

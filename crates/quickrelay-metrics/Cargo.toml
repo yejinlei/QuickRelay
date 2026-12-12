@@ -12,5 +12,6 @@ axum.workspace = true
 tokio.workspace = true
 tower.workspace = true
 serde.workspace = true
+prometheus.workspace = true
 quickrelay-auth.workspace = true
 quickrelay-config.workspace = true

@@ -1,77 +1,275 @@
 {
-  "annotations": { "list": [] },
-  "editable": true,
-  "title": "QuickRelay TURN",
-  "uid": "quickrelay-turn",
-  "schemaVersion": 39,
-  "version": 1,
-  "refresh": "15s",
-  "time": { "from": "now-6h", "to": "now" },
-  "templating": {
+  "annotations": {
     "list": [
       {
-        "name": "instance",
-        "type": "query",
-        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-        "query": "label_values(quickrelay_active_allocations, instance)",
-        "multi": true,
-        "includeAll": true
+        "builtIn": 1,
+        "datasource": "-- Grafana --",
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
       }
     ]
   },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
   "panels": [
     {
-      "type": "stat",
-      "title": "Active allocations",
-      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
-      "targets": [{ "expr": "sum(quickrelay_active_allocations{instance=~\"$instance\"})" }]
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "yellow", "value": 70}, {"color": "green", "value": 0}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "pluginVersion": "10.0.0",
+      "targets": [{"expr": "quickrelay_active_allocations{instance=~\"$instance\"}", "refId": "A"}],
+      "title": "活跃 Allocations",
+      "type": "stat"
     },
     {
-      "type": "stat",
-      "title": "Alloc errors (5m rate)",
-      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
-      "targets": [{ "expr": "sum(rate(quickrelay_allocate_errors_total{instance=~\"$instance\"}[5m]))" }]
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "thresholds": { "mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 70}, {"color": "red", "value": 90}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{"expr": "(quickrelay_active_allocations{instance=~\"$instance\"} / quickrelay_max_allocations{instance=~\"$instance\"}) * 100", "refId": "A"}],
+      "title": "容量使用率",
+      "type": "stat"
     },
     {
-      "type": "stat",
-      "title": "Dropped packets (5m rate)",
-      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
-      "targets": [{ "expr": "sum(rate(quickrelay_dropped_packets_total{instance=~\"$instance\"}[5m]))" }]
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{"expr": "quickrelay_active_permissions{instance=~\"$instance\"}", "refId": "A"}],
+      "title": "活跃 Permissions",
+      "type": "stat"
     },
     {
-      "type": "stat",
-      "title": "Relay throughput",
-      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{"expr": "quickrelay_active_channels{instance=~\"$instance\"}", "refId": "A"}],
+      "title": "活跃 Channel Bindings",
+      "type": "stat"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "fillOpacity": 20, "lineWidth": 2, "pointSize": 0 }, "thresholds": { "mode": "absolute", "steps": [{"color": "green", "value": null}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 8 },
+      "id": 5,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
-        { "expr": "sum(rate(quickrelay_relayed_bytes_c2p_total{instance=~\"$instance\"}[5m])) + sum(rate(quickrelay_relayed_bytes_p2c_total{instance=~\"$instance\"}[5m]))" }
+        {"expr": "rate(quickrelay_allocate_requests_total{instance=~\"$instance\"}[5m])", "legendFormat": "Allocate", "refId": "A"},
+        {"expr": "rate(quickrelay_permission_create_requests_total{instance=~\"$instance\"}[5m])", "legendFormat": "CreatePermission", "refId": "B"},
+        {"expr": "rate(quickrelay_channel_bind_requests_total{instance=~\"$instance\"}[5m])", "legendFormat": "ChannelBind", "refId": "C"},
+        {"expr": "rate(quickrelay_connect_requests_total{instance=~\"$instance\"}[5m])", "legendFormat": "Connect (RFC6062)", "refId": "D"},
+        {"expr": "rate(quickrelay_connection_bind_requests_total{instance=~\"$instance\"}[5m])", "legendFormat": "ConnectionBind (RFC6062)", "refId": "E"}
       ],
-      "fieldConfig": { "defaults": { "unit": "Bps" } }
+      "title": "控制面请求速率 (/s)",
+      "type": "timeseries"
     },
+
     {
-      "type": "timeseries",
-      "title": "Allocations over time",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
-      "targets": [{ "expr": "quickrelay_active_allocations{instance=~\"$instance\"}", "legendFormat": "{{instance}}" }]
-    },
-    {
-      "type": "timeseries",
-      "title": "Packets relayed / dropped (pps)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 2 } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 8 },
+      "id": 6,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true } },
       "targets": [
-        { "expr": "sum(rate(quickrelay_relayed_packets_c2p_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "c2p {{instance}}" },
-        { "expr": "sum(rate(quickrelay_relayed_packets_p2c_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "p2c {{instance}}" },
-        { "expr": "sum(rate(quickrelay_dropped_packets_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "drop {{instance}}" }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Relay bandwidth (bytes/s)",
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 13 },
-      "targets": [
-        { "expr": "sum(rate(quickrelay_relayed_bytes_c2p_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "client→peer {{instance}}" },
-        { "expr": "sum(rate(quickrelay_relayed_bytes_p2c_total{instance=~\"$instance\"}[5m])) by (instance)", "legendFormat": "peer→client {{instance}}" }
+        {"expr": "rate(quickrelay_allocate_errors_total{instance=~\"$instance\"}[5m])", "legendFormat": "Allocate 错误/s", "refId": "A"},
+        {"expr": "rate(quickrelay_dropped_packets_total{instance=~\"$instance\"}[5m])", "legendFormat": "Dropped packets/s", "refId": "B"}
       ],
-      "fieldConfig": { "defaults": { "unit": "Bps" } }
+      "title": "错误与丢包速率",
+      "type": "timeseries"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "pps", "custom": { "drawStyle": "line", "fillOpacity": 20, "lineWidth": 2 }, "thresholds": { "mode": "absolute", "steps": [{"color": "green", "value": null}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 17 },
+      "id": 7,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        {"expr": "rate(quickrelay_relayed_packets_c2p_total{instance=~\"$instance\"}[5m])", "legendFormat": "Client→Peer pkt/s", "refId": "A"},
+        {"expr": "rate(quickrelay_relayed_packets_p2c_total{instance=~\"$instance\"}[5m])", "legendFormat": "Peer→Client pkt/s", "refId": "B"}
+      ],
+      "title": "Relay 包速率",
+      "type": "timeseries"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "Bps", "custom": { "drawStyle": "line", "fillOpacity": 20, "lineWidth": 2 } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 17 },
+      "id": 8,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        {"expr": "rate(quickrelay_relayed_bytes_c2p_total{instance=~\"$instance\"}[5m])", "legendFormat": "Client→Peer B/s", "refId": "A"},
+        {"expr": "rate(quickrelay_relayed_bytes_p2c_total{instance=~\"$instance\"}[5m])", "legendFormat": "Peer→Client B/s", "refId": "B"}
+      ],
+      "title": "Relay 吞吐",
+      "type": "timeseries"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "bytes", "custom": { "drawStyle": "bars", "fillOpacity": 100, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 26 },
+      "id": 9,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true } },
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum(rate(quickrelay_relay_payload_size_bytes_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum(rate(quickrelay_relay_payload_size_bytes_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p95", "refId": "B"},
+        {"expr": "histogram_quantile(0.99, sum(rate(quickrelay_relay_payload_size_bytes_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p99", "refId": "C"},
+        {"expr": "sum(rate(quickrelay_relay_payload_size_bytes_sum{instance=~\"$instance\"}[5m])) / sum(rate(quickrelay_relay_payload_size_bytes_count{instance=~\"$instance\"}[5m]))", "legendFormat": "avg", "refId": "D"}
+      ],
+      "title": "Relay Payload 大小分布（p50/p95/p99）",
+      "type": "timeseries"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 30, "lineWidth": 2 }, "thresholds": { "mode": "absolute", "steps": [{"color": "green", "value": null}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 26 },
+      "id": 10,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true } },
+      "targets": [
+        {"expr": "quickrelay_active_tcp_pending{instance=~\"$instance\"}", "legendFormat": "TCP pending (RFC6062)", "refId": "A"}
+      ],
+      "title": "RFC 6062 TCP Pending 连接数",
+      "type": "timeseries"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 4, "x": 0, "y": 35 },
+      "id": 11,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{"expr": "quickrelay_workers_healthy{instance=~\"$instance\"}", "refId": "A"}],
+      "title": "Workers Healthy",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 1}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 4, "x": 4, "y": 35 },
+      "id": 12,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{"expr": "quickrelay_draining{instance=~\"$instance\"}", "refId": "A"}],
+      "title": "Draining",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{"color": "green", "value": null}] } },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 4, "x": 8, "y": 35 },
+      "id": 13,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [{"expr": "quickrelay_config_changes_total{instance=~\"$instance\"}", "refId": "A"}],
+      "title": "配置变更总数",
+      "type": "stat"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "Bps", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 43 },
+      "id": 14,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true } },
+      "targets": [
+        {"expr": "sum by (instance) (rate(quickrelay_relayed_bytes_c2p_total{instance=~\"$instance\"}[5m]) + rate(quickrelay_relayed_bytes_p2c_total{instance=~\"$instance\"}[5m]))", "legendFormat": "$instance 总带宽", "refId": "A"}
+      ],
+      "title": "全实例聚合带宽",
+      "type": "timeseries"
+    },
+
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 43 },
+      "id": 15,
+      "options": { "legend": { "displayMode": "table", "placement": "right", "showLegend": true } },
+      "targets": [
+        {"expr": "quickrelay_active_allocations{instance=~\"$instance\"}", "legendFormat": "$instance", "refId": "A"}
+      ],
+      "title": "每实例 Allocations 对比",
+      "type": "barchart"
     }
-  ]
+  ],
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": ["quickrelay", "turn", "stun"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "All", "value": "$all" },
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "definition": "label_values(quickrelay_active_allocations, instance)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Instance",
+        "multi": true,
+        "name": "instance",
+        "options": [],
+        "query": "label_values(quickrelay_active_allocations, instance)",
+        "refresh": 2,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-1h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "QuickRelay TURN Relay",
+  "uid": "quickrelay-turn-relay",
+  "version": 3,
+  "weekStart": ""
 }

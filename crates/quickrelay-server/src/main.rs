@@ -529,7 +529,7 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
     let tcp_bridge = tcp_bridge.expect("at least one TURN worker");
     let control = AggregateTurnControl(controls);
 
-    let metrics_reg = Arc::new(MetricsRegistry::new(cfg.turn.max_allocations as u64));
+    let metrics_reg = MetricsRegistry::new(cfg.server.instance_id.clone(), cfg.turn.max_allocations as u64);
     let runtime_store = Arc::new(RuntimeConfigStore::from_config(&cfg));
     let runtime_for_stats = Arc::clone(&runtime_store);
     let cp_state = ControlPlaneState::new(
@@ -611,6 +611,10 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
                 // without rebuilding sockets.
                 let snapshot = stats_runtime.snapshot();
                 stats_control.set_max_bps(snapshot.max_bps);
+
+                // Project Atomic* snapshot into the prometheus Registry so
+                // /metrics doesn't lag the data plane counters.
+                stats_reg.flush();
             }
         });
 

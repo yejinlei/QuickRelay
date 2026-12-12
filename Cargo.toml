@@ -55,6 +55,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal", "io-util"] }
 axum = "0.7"
 tower = "0.5"
+prometheus = "0.13"
 
 # --- TLS (Stage 4, RFC 8326 / RFC 7635) -----------------------------------
 rustls = "0.23"
