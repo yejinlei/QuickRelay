@@ -194,7 +194,7 @@ journalctl -u quickrelay -f</code></pre>
   <tr><td><code>max_allocations_per_user</code></td><td><code>64</code></td><td>usize</td><td><code>user-quota</code></td><td>单用户 Allocation 上限</td></tr>
   <tr><td><code>max_bps</code></td><td><code>0</code></td><td>u64</td><td><code>max-bps</code></td><td>每 Allocation 带宽上限（字节/秒）；0 = 无限；<span class="tag info">可热更新</span></td></tr>
   <tr><td><code>max_bps_per_user_total</code></td><td><code>0</code></td><td>u64</td><td>—</td><td><strong>每用户聚合带宽上限</strong>（字节/秒）；0 = 无限；与 <code>max_bps</code> 叠加生效。为 QuickMeet N:N mesh 场景设计：一个 participant 开 N−1 条 relay，没有这个硬限制会把 relay 池的整体带宽吃满。推荐生产值：<code>125_000_000</code>（100 Mbps / 用户）。<span class="tag warn">不可热更新</span></td></tr>
-  <tr><td><code>alternate_server</code></td><td>未设置</td><td>SocketAddr?</td><td>—</td><td>满载 / drain 时返回 <code>300 Try Alternate</code> 重定向目标；例如 <code>"192.168.0.11:3478"</code></td></tr>
+  <tr><td><code>alternate_server</code></td><td>未设置</td><td>SocketAddr?</td><td>—</td><td>集群第二节点地址；任意节点在<strong>三种过载场景</strong>（实例满载、用户超配额、优雅排空、端口池耗尽）下均返回 <code>300 Try Alternate</code> + <code>ALTERNATE-SERVER</code> 属性指向此地址；未设置时退回原错误码（486/508）</td></tr>
   <tr><td><code>allow_udp_relay</code></td><td><code>true</code></td><td>bool</td><td>—</td><td>是否允许 UDP relay 转发；<span class="tag info">可热更新</span></td></tr>
   <tr><td><code>allow_tcp_relay</code></td><td><code>true</code></td><td>bool</td><td>—</td><td>是否允许 TCP / TLS 转发；<span class="tag info">可热更新</span></td></tr>
 </tbody>
@@ -354,6 +354,98 @@ max_bps_per_user_total = 50_000_000  # per 用户总计: 50 Mbps
 alternate_server = "192.168.0.11:3478"</code></pre>
 
 <p><strong>调优公式</strong>：<code>max_bps_per_user_total ≥ max_bps × (N−1)</code>，其中 N 是你要支持的最大会议人数。如果两者配置冲突（per-alloc 上限 × N−1 超过 per-user 上限），per-user 先扣满，超出的 relay 包走 <code>486 Allocation Quota Reached</code> —— 比只靠 per-alloc 限流的体验好得多，因为所有 Allocation 同时感受到"快用完了"的背压，而不是某一条先被拒绝。</p>
+</div>
+
+<!-- 场景 1.5：集群 Alternate Server -->
+<div class="sc-card">
+<h3><span class="num-head">1.5</span>两节点集群 — 300 Try Alternate 负载重定向</h3>
+<p><strong>痛点</strong>：单节点容量有上限（端口池、内存、CPU、网卡带宽），QuickMeet N:N 会议高峰时需要多节点横向扩展，但客户端不知道应该连哪个。</p>
+
+<p><strong>QuickRelay 的方案</strong>：协议层 <strong>自动</strong> 处理 —— 客户端 Allocate 到达过载节点，节点直接返回 STUN <code>300 Try Alternate</code> + <code>ALTERNATE-SERVER</code> 属性，WebRTC / QuickMeet SFU 收到后自动向新节点重发 Allocate，零客户端代码改动。</p>
+
+<h4>300 触发场景（全部覆盖）</h4>
+<table>
+<thead><tr><th>触发条件</th><th>返回码（alternate_server 已配）</th><th>返回码（alternate_server 未配）</th><th>代码位置</th></tr></thead>
+<tbody>
+  <tr><td>实例 <code>max_allocations</code> 满载</td><td><strong>300 Try Alternate</strong></td><td>508 InsufficientCapacity</td><td>shard.allocate()</td></tr>
+  <tr><td>用户 <code>max_allocations_per_user</code> 超配额</td><td><strong>300 Try Alternate</strong></td><td>486 AllocationQuotaReached</td><td>shard.allocate()</td></tr>
+  <tr><td>relay 端口池耗尽</td><td><strong>300 Try Alternate</strong></td><td>508 InsufficientCapacity</td><td>shard.allocate()</td></tr>
+  <tr><td>Graceful drain（/api/v1/drain 触发）</td><td><strong>300 Try Alternate</strong></td><td>508 InsufficientCapacity</td><td>shard.allocate()</td></tr>
+</tbody>
+</table>
+
+<div class="tip-box">
+  <p><strong>设计原则</strong>：<code>alternate_server</code> 是一个<strong>硬编码目标</strong>，不是负载均衡器。它的角色是"失败转移"，不是"流量切分"。真正的主动负载选路靠的是 QuickMeet SFU 侧 —— SFU 在 Allocate 之前先查两个节点的 <code>/readyz</code>，哪台空闲率高就连哪台。<code>alternate_server</code> 是 SFU 没来得及做预判时的<strong>兜底路径</strong>。</p>
+</div>
+
+<h4>两节点集群部署（端口段互斥 + 双向 alternate）</h4>
+<p>Share-Nothing 架构，节点间<strong>不共享状态</strong>。每个节点各自维护 Allocation 表、端口池、用户带宽桶，互不干扰。关键配置：</p>
+
+<pre><code># —— 节点 A（192.168.0.10）——
+[server]
+instance_id = "quickrelay-1"
+listening_ip = ["0.0.0.0"]
+listening_port = 3478
+
+[turn]
+relay_ip = "192.168.0.10"
+relay_advertise_ip = "120.48.95.95"     # 云 EIP NAT 场景
+# 端口段与节点 B 严格互斥
+min_port = 49152
+max_port = 53000                         # 约 3800 个 relay 端口
+
+max_allocations = 3500                   # 比端口数少留安全余量
+max_allocations_per_user = 64
+max_bps = 10_000_000
+max_bps_per_user_total = 50_000_000
+
+# —— 关键：指向节点 B ——
+alternate_server = "192.168.0.11:3478"
+
+
+# —— 节点 B（192.168.0.11）——
+[server]
+instance_id = "quickrelay-2"
+listening_ip = ["0.0.0.0"]
+listening_port = 3478
+
+[turn]
+relay_ip = "192.168.0.11"
+relay_advertise_ip = "120.48.96.96"     # 独立 EIP
+
+# 端口段与节点 A 严格互斥
+min_port = 53001
+max_port = 57000                         # 约 4000 个 relay 端口
+
+max_allocations = 3700
+max_allocations_per_user = 64
+max_bps = 10_000_000
+max_bps_per_user_total = 50_000_000
+
+# —— 关键：指向节点 A（双向）——
+alternate_server = "192.168.0.10:3478"</code></pre>
+
+<h4>3 节点以上怎么配？</h4>
+<p>单 <code>alternate_server</code> 只支持指一个节点。3 节点集群建议两种做法：</p>
+<ul>
+  <li><strong>简单方案</strong>：所有节点的 <code>alternate_server</code> 指向同一个"热备"节点（节点 C 永远不主动接 Allocate，只接 A/B 过载 redirect）</li>
+  <li><strong>正规方案</strong>：在 QuickMeet SFU 侧实现多节点负载均衡 —— SFU 维护一个节点池，每次 Allocate 挑最少连接的节点，节点返回 300 后 SFU 从池子排除它重试另一个。不需要 QuickRelay 再额外改代码</li>
+</ul>
+
+<h4>Graceful drain 实战</h4>
+<p>需要滚更节点 A 时：</p>
+<pre><code># 1. 触发 drain（所有新 Allocate 立即返回 300 到节点 B）
+curl -X POST http://192.168.0.10:18081/api/v1/drain
+
+# 2. 监控现有 Allocation 自然过期（最长 600s）
+watch -n 10 "curl -s http://192.168.0.10:18081/readyz | jq ."
+# readyz 会一直返回 503，直到最后一条 Allocation 释放
+
+# 3. 当 allocations=0 时安全重启
+systemctl restart quickrelay
+
+# 4. 取消 drain（新 Allocate 重新接受）
+curl -X DELETE http://192.168.0.10:18081/api/v1/drain</code></pre>
 </div>
 
 <!-- 场景 2 -->
