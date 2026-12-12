@@ -193,6 +193,7 @@ journalctl -u quickrelay -f</code></pre>
   <tr><td><code>max_allocations</code></td><td><code>5000</code></td><td>usize</td><td>—</td><td>本实例最大并发 Allocation（约 16 MB 状态表）；0 报错</td></tr>
   <tr><td><code>max_allocations_per_user</code></td><td><code>64</code></td><td>usize</td><td><code>user-quota</code></td><td>单用户 Allocation 上限</td></tr>
   <tr><td><code>max_bps</code></td><td><code>0</code></td><td>u64</td><td><code>max-bps</code></td><td>每 Allocation 带宽上限（字节/秒）；0 = 无限；<span class="tag info">可热更新</span></td></tr>
+  <tr><td><code>max_bps_per_user_total</code></td><td><code>0</code></td><td>u64</td><td>—</td><td><strong>每用户聚合带宽上限</strong>（字节/秒）；0 = 无限；与 <code>max_bps</code> 叠加生效。为 QuickMeet N:N mesh 场景设计：一个 participant 开 N−1 条 relay，没有这个硬限制会把 relay 池的整体带宽吃满。推荐生产值：<code>125_000_000</code>（100 Mbps / 用户）。<span class="tag warn">不可热更新</span></td></tr>
   <tr><td><code>alternate_server</code></td><td>未设置</td><td>SocketAddr?</td><td>—</td><td>满载 / drain 时返回 <code>300 Try Alternate</code> 重定向目标；例如 <code>"192.168.0.11:3478"</code></td></tr>
   <tr><td><code>allow_udp_relay</code></td><td><code>true</code></td><td>bool</td><td>—</td><td>是否允许 UDP relay 转发；<span class="tag info">可热更新</span></td></tr>
   <tr><td><code>allow_tcp_relay</code></td><td><code>true</code></td><td>bool</td><td>—</td><td>是否允许 TCP / TLS 转发；<span class="tag info">可热更新</span></td></tr>
@@ -322,6 +323,37 @@ bearer_token = "$(openssl rand -hex 24)"
 [metrics]
 enabled = true
 bind_addr = "0.0.0.0:9090"</code></pre>
+
+<h4>QuickMeet 带宽策略 — 1:N 广播 vs N:N 多人会议</h4>
+
+<p>QuickRelay 是 TURN 中继，不是 SFU。媒体混合在 QuickMeet SFU 完成。QuickRelay 只负责把每个 participant 的上行发到 SFU，SFU 混流后下行给所有人。下面是两种会议模式的典型带宽模型。</p>
+
+<table>
+<thead><tr><th>会议模式</th><th>拓扑</th><th>每人 Allocation 数</th><th>带宽模型</th><th>推荐 <code>max_bps</code></th><th>推荐 <code>max_bps_per_user_total</code></th></tr></thead>
+<tbody>
+  <tr><td><strong>1:N 广播</strong>（讲师 → 多听众）</td><td>讲师 1 Alloc → SFU → 听众各 1 Alloc</td><td>讲师 1，听众 1</td><td>O(N)，SFU 做混流</td><td>10_000_000（10 Mbps / Alloc）</td><td>25_000_000（25 Mbps / 用户）</td></tr>
+  <tr><td><strong>N:N 小会议</strong>（≤5 人纯 mesh，无 SFU）</td><td>每人 N−1 条直连 relay</td><td>5 人 → 每人 4 Alloc</td><td>O(N²)，SFU 不介入</td><td>5_000_000（5 Mbps / Alloc）</td><td>50_000_000（50 Mbps / 用户）</td></tr>
+  <tr><td><strong>N:N 大会议</strong>（≥10 人，SFU 收束）</td><td>每人 1 Alloc 上送 SFU，SFU 混流下发</td><td>每人 1</td><td>O(N)，同 1:N</td><td>10_000_000（10 Mbps / Alloc）</td><td>25_000_000（25 Mbps / 用户）</td></tr>
+</tbody>
+</table>
+
+<div class="tip-box">
+  <p><strong>为什么一定要 <code>max_bps_per_user_total</code>？</strong></p>
+  <p>5 人 N:N mesh 中，一个 participant 开 4 条 relay，每条 <code>max_bps</code> = 10 Mbps。没有 per-user 上限时理论上这个用户可以吃掉 40 Mbps 下行。5 个用户就是 200 Mbps —— 对 TURN 中继来说就是 400 Mbps 双向流量，很容易打爆云主机网卡或 EIP 带宽。加了 per-user 硬限制后，不管一个用户开多少条 Allocation，总量封顶。</p>
+</div>
+
+<pre><code># QuickMeet 混合场景配置（1:N 直播 + N:N 多人会议共存）
+[turn]
+relay_ip = "192.168.0.10"
+min_port = 49152
+max_port = 57000
+max_allocations = 10000
+max_allocations_per_user = 100      # N:N 50 人 mesh 上限是 49
+max_bps = 10_000_000                 # per Allocation: 10 Mbps
+max_bps_per_user_total = 50_000_000  # per 用户总计: 50 Mbps
+alternate_server = "192.168.0.11:3478"</code></pre>
+
+<p><strong>调优公式</strong>：<code>max_bps_per_user_total ≥ max_bps × (N−1)</code>，其中 N 是你要支持的最大会议人数。如果两者配置冲突（per-alloc 上限 × N−1 超过 per-user 上限），per-user 先扣满，超出的 relay 包走 <code>486 Allocation Quota Reached</code> —— 比只靠 per-alloc 限流的体验好得多，因为所有 Allocation 同时感受到"快用完了"的背压，而不是某一条先被拒绝。</p>
 </div>
 
 <!-- 场景 2 -->

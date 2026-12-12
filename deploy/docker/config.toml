@@ -19,6 +19,9 @@ peer_relay_ranges = []
 max_allocations = 5000
 max_allocations_per_user = 64
 max_bps = 0
+# Per-user aggregate bandwidth cap for N:N mesh (QuickMeet).
+# Default 0 = unlimited; set to e.g. 125_000_000 (100 Mbps/user) in production.
+# max_bps_per_user_total = 125_000_000
 allow_udp_relay = true
 allow_tcp_relay = true
 

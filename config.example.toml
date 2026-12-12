@@ -17,7 +17,13 @@ max_port = 57000                   # coturn: max-port (disjoint per instance)
 peer_relay_ranges = []             # optional: [[57001, 65000]] for startup overlap check
 max_allocations = 5000             # design headroom (~16 MB state table)
 max_allocations_per_user = 64      # coturn: user-quota
-max_bps = 0                        # coturn: max-bps (0 = unlimited)
+max_bps = 0                        # coturn: max-bps (0 = unlimited) — per-allocation cap
+# Per-user aggregate bandwidth cap in bytes/sec (0 = unlimited).
+# Enforced on top of max_bps. Critical for N:N mesh (QuickMeet) where one
+# participant opens N-1 relays: without this cap a single user could
+# consume the relay pool bandwidth that 50 1:1 pairs would collectively use.
+# Example values: 25_000_000 (25 Mbps / user), 125_000_000 (100 Mbps / user).
+# max_bps_per_user_total = 125_000_000
 # alternate_server = "192.168.0.11:3478"  # 300 Try Alternate redirect on overload/drain
 allow_udp_relay = true
 allow_tcp_relay = true
