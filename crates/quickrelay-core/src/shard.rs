@@ -15,8 +15,8 @@ pub const DEFAULT_LIFETIME_SECS: u32 = 600;
 pub const MAX_LIFETIME_SECS: u32 = 3600;
 /// Permission lifetime in seconds (RFC 8656 §9).
 pub const PERMISSION_LIFETIME_SECS: u64 = 300;
-/// Channel binding lifetime in seconds (RFC 8656 §12).
-pub const CHANNEL_LIFETIME_SECS: u64 = 600;
+/// Channel binding lifetime in seconds (RFC 8656 §12, default 5 minutes).
+pub const CHANNEL_LIFETIME_SECS: u64 = 300;
 /// UDP protocol number for REQUESTED-TRANSPORT (RFC 8656 §7.1).
 pub const TRANSPORT_UDP: u8 = 17;
 /// TCP protocol number for REQUESTED-TRANSPORT (RFC 6062 §4.1).
@@ -891,6 +891,8 @@ impl AllocShard {
     }
 
     /// Non-O(N) expiry sweep: pops only expired entries from the min-heap (`O(k log N)`).
+    /// Also actively cleans expired permissions (300 s) and channel bindings (300 s)
+    /// across all active allocations so long-running instances do not leak memory.
     /// Returns the list of freed relay addresses so the transport worker can close their sockets.
     pub fn sweep_expired(&mut self, now_secs: u64) -> Vec<SocketAddr> {
         let mut freed = Vec::new();
@@ -911,6 +913,33 @@ impl AllocShard {
                 }
             }
         }
+
+        // Passive-only permissions/channels accumulate on allocations that see
+        // no traffic. One sweep every ~60 s is cheap and keeps memory bounded.
+        for alloc in self.by_id.values_mut() {
+            let expired_perms: Vec<IpAddr> = alloc
+                .permissions
+                .iter()
+                .filter(|(_, &exp)| exp <= now_secs)
+                .map(|(&ip, _)| ip)
+                .collect();
+            for ip in expired_perms {
+                alloc.permissions.remove(&ip);
+            }
+
+            let expired_chs: Vec<u16> = alloc
+                .channels_by_num
+                .iter()
+                .filter(|(_, &(_, exp))| exp <= now_secs)
+                .map(|(&num, _)| num)
+                .collect();
+            for num in expired_chs {
+                if let Some((peer, _)) = alloc.channels_by_num.remove(&num) {
+                    alloc.channels_by_peer.remove(&peer);
+                }
+            }
+        }
+
         freed
     }
 
@@ -921,6 +950,25 @@ impl AllocShard {
             + self.by_tuple.capacity() * (std::mem::size_of::<FiveTuple>() + 8)
             + self.by_relay.capacity() * (std::mem::size_of::<SocketAddr>() + 8)
             + self.expiry_heap.capacity() * std::mem::size_of::<ExpiryEntry>()
+    }
+
+    /// One-pass count of active permissions, channels, and unbound TCP peer
+    /// connections across all current allocations. Called once per engine tick
+    /// (~10 ms) so O(N) is fine — N tops out at `max_allocations` (5 000).
+    pub fn population_counts(&self) -> (usize, usize, usize) {
+        let mut perms = 0usize;
+        let mut chans = 0usize;
+        let mut pending = 0usize;
+        for alloc in self.by_id.values() {
+            perms += alloc.permissions.len();
+            chans += alloc.channels_by_num.len();
+            for peer in alloc.tcp_peers.values() {
+                if peer.client_data.is_none() {
+                    pending += 1;
+                }
+            }
+        }
+        (perms, chans, pending)
     }
 
     fn remove_allocation(&mut self, id: u64) -> Option<SocketAddr> {

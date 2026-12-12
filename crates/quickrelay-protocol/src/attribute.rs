@@ -163,13 +163,12 @@ pub const fn is_trailer_only(kind: AttributeKind) -> bool {
 
 /// STUN error codes a message can carry, as ready-made [`ErrorCode`] values.
 ///
-/// Only codes with a row in a published error-code table are offered here:
-/// the six STUN codes RFC 5389 Section 15.6 defines (300, 400, 401, 420, 438,
-/// 500), the ICE role conflict 487 that RFC 8445 Section 16.2 adds, and the
-/// TURN-only 508 that RFC 8656 Section 19 registers. 370, 386, 388 and 430
-/// appear in no current STUN error-code table -- 430 was RFC 3489's "Stale
-/// Credentials" and 386/388 were draft numbers that never made 5389 -- so
-/// there is no helper for them: a peer that still sends one is read through
+/// Covers the six STUN codes RFC 5389 Section 15.6 defines (300, 400, 401,
+/// 420, 438, 500), the ICE role conflict 487 that RFC 8445 Section 16.2 adds,
+/// the TURN-specific registry RFC 8656 Section 19 lists (403, 437, 440-443,
+/// 447-448, 481-482, 486, 508), and the two RFC 6156 IPv6 error codes (481,
+/// 482). RFC 3489's deprecated 430 "Stale Credentials" was never registered and
+/// is intentionally omitted: a peer that still sends it is read through
 /// [`ErrorCode::read_value`], never written by this crate.
 pub mod error_code {
     use super::ErrorCode;
@@ -217,6 +216,70 @@ pub mod error_code {
             class: 4,
             number: 40,
             reason: b"Address Family not Supported".to_vec(),
+        }
+    }
+    /// 437, Allocation Mismatch (RFC 8656 Section 19, TURN).
+    pub fn allocation_mismatch() -> ErrorCode {
+        ErrorCode { class: 4, number: 37, reason: b"Allocation Mismatch".to_vec() }
+    }
+    /// 441, Wrong Credentials (RFC 8656 Section 19, TURN).
+    pub fn wrong_credentials() -> ErrorCode {
+        ErrorCode { class: 4, number: 41, reason: b"Wrong Credentials".to_vec() }
+    }
+    /// 442, Unsupported Transport Protocol (RFC 8656 Section 19, TURN).
+    pub fn unsupported_transport_protocol() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 42,
+            reason: b"Unsupported Transport Protocol".to_vec(),
+        }
+    }
+    /// 443, Unsupported Peer Address Family (RFC 8656 Section 19, TURN).
+    pub fn unsupported_peer_address_family() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 43,
+            reason: b"Unsupported Peer Address Family".to_vec(),
+        }
+    }
+    /// 447, Connection Timeout or Failure (RFC 8656 Section 19 / RFC 6062).
+    pub fn connection_timeout_or_failure() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 47,
+            reason: b"Connection Timeout or Failure".to_vec(),
+        }
+    }
+    /// 448, Connection Already Exists (RFC 8656 Section 19 / RFC 6062).
+    pub fn connection_already_exists() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 48,
+            reason: b"Connection Already Exists".to_vec(),
+        }
+    }
+    /// 481, Requested Family Not Supported (RFC 6156).
+    pub fn requested_family_not_supported() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 81,
+            reason: b"Requested Family Not Supported".to_vec(),
+        }
+    }
+    /// 482, Peer Address Family Mismatch (RFC 6156).
+    pub fn peer_address_family_mismatch() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 82,
+            reason: b"Peer Address Family Mismatch".to_vec(),
+        }
+    }
+    /// 486, Allocation Quota Reached (RFC 8656 Section 19, TURN).
+    pub fn allocation_quota_reached() -> ErrorCode {
+        ErrorCode {
+            class: 4,
+            number: 86,
+            reason: b"Allocation Quota Reached".to_vec(),
         }
     }
 }

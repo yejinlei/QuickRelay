@@ -124,6 +124,15 @@ pub struct TurnCounters {
     pub relayed_bytes_c2p: AtomicU64,
     pub relayed_bytes_p2c: AtomicU64,
     pub dropped_packets: AtomicU64,
+    /// TURN-specific control-plane request counters.
+    pub permission_create_requests: AtomicU64,
+    pub channel_bind_requests: AtomicU64,
+    pub connect_requests: AtomicU64,
+    pub connection_bind_requests: AtomicU64,
+    /// Population gauges (scraped at tick time, set by iterating the shard).
+    pub active_permissions: AtomicU64,
+    pub active_channels: AtomicU64,
+    pub active_tcp_pending: AtomicU64,
 }
 
 /// Handle to stop or drain a running [`TurnEngine`] from another thread.
@@ -428,6 +437,12 @@ impl TurnEngine {
                     self.pending_connect_tx.remove(&id);
                 }
             }
+
+            // Recompute population gauges cheaply (one pass over active allocs).
+            let (perms, chans, pending_tcp) = self.shard.population_counts();
+            self.counters.active_permissions.store(perms as u64, Ordering::Relaxed);
+            self.counters.active_channels.store(chans as u64, Ordering::Relaxed);
+            self.counters.active_tcp_pending.store(pending_tcp as u64, Ordering::Relaxed);
             self.counters
                 .active_allocations
                 .store(self.shard.active_allocations() as u64, Ordering::Relaxed);
@@ -950,6 +965,7 @@ impl TurnEngine {
                     .create_permission(five_tuple, &ctx.username, &peer_ips, now)
                 {
                     Ok(()) => {
+                        self.counters.permission_create_requests.fetch_add(1, Ordering::Relaxed);
                         if let Ok(wire) = build_response(
                             0x0108,
                             &txid,
@@ -988,6 +1004,7 @@ impl TurnEngine {
                         .channel_bind(five_tuple, &ctx.username, c, p, now)
                     {
                         Ok(()) => {
+                            self.counters.channel_bind_requests.fetch_add(1, Ordering::Relaxed);
                             if let Ok(wire) = build_response(
                                 0x0109,
                                 &txid,
@@ -1047,6 +1064,7 @@ impl TurnEngine {
                     now,
                 ) {
                     Ok(relay_addr) => {
+                        self.counters.connect_requests.fetch_add(1, Ordering::Relaxed);
                         let txid_bytes = *txid.as_bytes();
                         self.pending_connect_tx.insert(
                             conn_id.clone(),
@@ -1127,6 +1145,7 @@ impl TurnEngine {
                     now,
                 ) {
                     Ok((_relay_addr, peer_addr)) => {
+                        self.counters.connection_bind_requests.fetch_add(1, Ordering::Relaxed);
                         let attrs = [Attribute::ConnectionId(conn_id)];
                         if let Ok(wire) = build_response(
                             0x010B,

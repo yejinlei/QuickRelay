@@ -46,7 +46,11 @@ impl TurnError {
             TurnError::ConnectionAlreadyExists => 448,
             TurnError::AllocationQuotaReached => 486,
             TurnError::InsufficientCapacity(_) => 508,
-            TurnError::RateLimited => 429,
+            // Rate limiting is not a named TURN error code; 486 (Allocation
+            // Quota Reached) is the closest IANA-registered code for
+            // "request denied due to quota/throttle". 429 is HTTP-only and
+            // must never appear in a STUN/TURN response.
+            TurnError::RateLimited => 486,
         }
     }
 
@@ -63,7 +67,7 @@ impl TurnError {
             TurnError::ConnectionAlreadyExists => "Connection Already Exists",
             TurnError::AllocationQuotaReached => "Allocation Quota Reached",
             TurnError::InsufficientCapacity(_) => "Insufficient Capacity",
-            TurnError::RateLimited => "Rate Limited",
+            TurnError::RateLimited => "Allocation Quota Reached",
         }
     }
 }

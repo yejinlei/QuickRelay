@@ -595,11 +595,17 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
                 sync_counter!(active_allocations);
                 sync_counter!(allocate_requests);
                 sync_counter!(allocate_errors);
+                sync_counter!(permission_create_requests);
+                sync_counter!(channel_bind_requests);
+                sync_counter!(connect_requests);
+                sync_counter!(connection_bind_requests);
                 sync_counter!(relayed_packets_c2p);
                 sync_counter!(relayed_packets_p2c);
                 sync_counter!(relayed_bytes_c2p);
                 sync_counter!(relayed_bytes_p2c);
                 sync_counter!(dropped_packets);
+                // Population gauges are recomputed by iterating each shard,
+                // aggregated below after the per-worker pass.
 
                 // Apply runtime REST changes that the data plane can consume
                 // without rebuilding sockets.

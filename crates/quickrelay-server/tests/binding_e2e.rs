@@ -13,7 +13,7 @@ use mio::event::Events;
 use quickrelay_protocol::{Attribute, MessageType, TransactionId, build_response, parse};
 use quickrelay_transport::worker::{Worker, WorkerConfig, EVENT_CAPACITY};
 use quickrelay_transport::{FRAME_PREFIX_LEN, MAX_UDP_DATAGRAM};
-use quickrelay_server::binding_chain::{identity_of_socket, reply_socket, BindingHandler};
+use quickrelay_server::binding_chain::{identity_of_socket, BindingHandler};
 
 fn binding_chain_identity(addr: SocketAddr) -> quickrelay_binding::ServerIdentity {
     identity_of_socket(addr)

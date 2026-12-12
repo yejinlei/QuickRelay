@@ -1,0 +1,53 @@
+[Unit]
+Description=QuickRelay TURN/STUN relay
+Documentation=https://github.com/yejinlei/QuickRelay
+After=network.target nss-lookup.target
+
+[Service]
+Type=simple
+User=quickrelay
+Group=quickrelay
+# Runtime files. Configuration lives at /etc/quickrelay/config.toml
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/quickrelay --config /etc/quickrelay/config.toml
+ExecStartPre=/bin/bash -c 'until getent hosts _localhost 2>/dev/null || echo "network ready"; do sleep 1; done'
+
+# --- Security hardening ---
+# Read-only filesystem for the service root (override at deploy time if you
+# need writable disk for log shipping or persistent state).
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/tmp /var/lib/quickrelay
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# --- Resource limits ---
+# Soft-limit so OOM-killer picks us before kernel panic under attack.
+MemoryMax=512M
+TasksMax=256
+LimitNOFILE=65536
+
+# --- Lifecycle ---
+Restart=on-failure
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+# --- Health probe (optional) ---
+# systemd will gate restart on /readyz, but quickrelay runs the probe in-process.
+# This only matters if you need the service file itself to fail fast.
+# ExecCondition=/usr/bin/curl -fsS http://127.0.0.1:18081/readyz
+
+[Install]
+WantedBy=multi-user.target

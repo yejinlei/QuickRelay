@@ -5,20 +5,10 @@
 //! the RFC 8489 trailer ordering rules.
 //!
 //! Zero-copy read path, no I/O, no threads, no locks, no `tokio`/`mio`.
-//
-//! FROZEN API (F0) — see docs/architecture/workspace-layout.md §4.
-//! OWNED BY: YEJ-140. NO OTHER ISSUE MAY EDIT THIS CRATE.
-//
-//! TODO(YEJ-140): replace this placeholder with the real `pub mod` list
-//! (`message`, `attribute`, `message_type`, `address`, `fingerprint`,
-//! `integrity`, `error`, `transaction_id`) plus the `pub use` surface in §4.
-pub const SKELETON: &str = "quickrelay-protocol skeleton — replaced by YEJ-140";
-
 
 // ------------------------------------------------------------------------
-// YEJ-140 (2026-09-22): the real module list and `pub use` surface required by
-// `docs/architecture/workspace-layout.md` §4. Appended after the frozen
-// placeholder above, which is preserved verbatim per §0 / §4.11.
+// YEJ-140 (2026-09-22): module list and `pub use` surface required by
+// `docs/architecture/workspace-layout.md` §4.
 // ------------------------------------------------------------------------
 
 pub mod address;

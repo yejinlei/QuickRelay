@@ -24,6 +24,8 @@ COPY config.example.toml /etc/quickrelay/config.toml
 EXPOSE 3478/udp 3478/tcp 5349/tcp 9090/tcp 8081/tcp
 
 USER quickrelay
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:18081/readyz || exit 1
 ENTRYPOINT ["/usr/local/bin/quickrelay"]
 # Production: mount a customized config and pass --config.
 # Without args the image runs CLI STUN-only mode on 0.0.0.0:3478.

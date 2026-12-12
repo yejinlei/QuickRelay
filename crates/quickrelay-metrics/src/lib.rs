@@ -36,6 +36,13 @@ pub struct MetricsRegistry {
     pub config_changes_total: AtomicU64,
     pub workers_healthy: AtomicBool,
     pub draining: AtomicBool,
+    pub permission_create_requests: AtomicU64,
+    pub channel_bind_requests: AtomicU64,
+    pub connect_requests: AtomicU64,
+    pub connection_bind_requests: AtomicU64,
+    pub active_permissions: AtomicU64,
+    pub active_channels: AtomicU64,
+    pub active_tcp_pending: AtomicU64,
 }
 
 impl MetricsRegistry {
@@ -221,10 +228,24 @@ async fn metrics(State(st): State<Arc<ControlPlaneState>>) -> impl IntoResponse 
     let body = format!(
         "# TYPE quickrelay_active_allocations gauge\n\
          quickrelay_active_allocations{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_active_permissions gauge\n\
+         quickrelay_active_permissions{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_active_channels gauge\n\
+         quickrelay_active_channels{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_active_tcp_pending gauge\n\
+         quickrelay_active_tcp_pending{{instance=\"{id}\"}} {}\n\
          # TYPE quickrelay_allocate_requests_total counter\n\
          quickrelay_allocate_requests_total{{instance=\"{id}\"}} {}\n\
          # TYPE quickrelay_allocate_errors_total counter\n\
          quickrelay_allocate_errors_total{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_permission_create_requests_total counter\n\
+         quickrelay_permission_create_requests_total{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_channel_bind_requests_total counter\n\
+         quickrelay_channel_bind_requests_total{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_connect_requests_total counter\n\
+         quickrelay_connect_requests_total{{instance=\"{id}\"}} {}\n\
+         # TYPE quickrelay_connection_bind_requests_total counter\n\
+         quickrelay_connection_bind_requests_total{{instance=\"{id}\"}} {}\n\
          # TYPE quickrelay_relayed_packets_c2p_total counter\n\
          quickrelay_relayed_packets_c2p_total{{instance=\"{id}\"}} {}\n\
          # TYPE quickrelay_relayed_packets_p2c_total counter\n\
@@ -238,8 +259,15 @@ async fn metrics(State(st): State<Arc<ControlPlaneState>>) -> impl IntoResponse 
          # TYPE quickrelay_config_changes_total counter\n\
          quickrelay_config_changes_total{{instance=\"{id}\"}} {}\n",
         m.active_allocations.load(Ordering::Relaxed),
+        m.active_permissions.load(Ordering::Relaxed),
+        m.active_channels.load(Ordering::Relaxed),
+        m.active_tcp_pending.load(Ordering::Relaxed),
         m.allocate_requests.load(Ordering::Relaxed),
         m.allocate_errors.load(Ordering::Relaxed),
+        m.permission_create_requests.load(Ordering::Relaxed),
+        m.channel_bind_requests.load(Ordering::Relaxed),
+        m.connect_requests.load(Ordering::Relaxed),
+        m.connection_bind_requests.load(Ordering::Relaxed),
         m.relayed_packets_c2p.load(Ordering::Relaxed),
         m.relayed_packets_p2c.load(Ordering::Relaxed),
         m.relayed_bytes_c2p.load(Ordering::Relaxed),
