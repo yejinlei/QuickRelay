@@ -1,0 +1,70 @@
+# QuickStack topology — single-host cluster: QuickRelay (TURN/STUN) + QuickMeet (signaling/SFU).
+#
+# Deploy with:
+#   quickstack cluster deploy -f topology.example.toml
+#
+# The DSL mirrors QuickRelay's config.example.toml and QuickMeet's config/,
+# so values below map 1:1 to what each component loads at runtime.
+
+name = "production"
+
+[[nodes]]
+id = "node-1"
+host = "120.48.95.95"          # public EIP (informational for local render)
+user = "root"
+roles = ["quickrelay", "quickmeet", "prometheus", "grafana"]
+
+[quickrelay]
+instance_id = "quickrelay-1"
+listening_port = 3478
+# Private NIC IP (behind cloud EIP/NAT). Set relay_advertise_ip to the EIP.
+relay_ip = "192.168.16.2"
+relay_advertise_ip = "120.48.95.95"
+relay_range = { lo = 49152, hi = 49651 }   # instance 1 of a 2-instance pair
+num_workers = 0
+log_level = "info"
+auth_realm = "quickrelay"
+auth_namespace = "default"
+static_auth_secret = "40ba8f0fbefebbbc9adb026ab449cf2beea3cb5e970e9880"
+rest_enabled = true
+rest_bind = "127.0.0.1:9090"
+rest_bearer_token = "change-me-rest-token"
+metrics_enabled = true
+metrics_bind = "127.0.0.1:9091"
+max_allocations = 5000
+# Cluster peer — 300 Try Alternate on overload/drain. Uncomment for a 2nd instance.
+# alternate_server = "120.48.95.95:3479"
+allow_tcp_relay = false
+
+[quickmeet]
+bind_host = "127.0.0.1"
+# Allowed network CIDRs (QuickMeet validate() requires non-empty).
+cidrs = ["127.0.0.1/32", "192.168.0.0/16"]
+signaling_port = 8081
+media_port = 8080
+# QuickMeet issues ephemeral TURN creds to the browser; share the relay secret.
+quickrelay_secret = "40ba8f0fbefebbbc9adb026ab449cf2beea3cb5e970e9880"
+# ICE servers advertised to browsers.
+stun_urls = ["stun:120.48.95.95:3478"]
+turn_urls = ["turn:120.48.95.95:3478"]
+turn_ttl = 600
+interop = false
+
+# --- Observability stack (Prometheus + Grafana) ----------------------------
+# Both are optional roles; omit them from `roles` to deploy only the data plane.
+# Prometheus scrapes every quickrelay node's [metrics] bind automatically.
+[prometheus]
+bind = "127.0.0.1:9095"
+storage_path = "/var/lib/quickstack/prometheus"
+retention = "15d"
+scrape_interval = "15s"
+# Empty = auto-discover from [quickrelay] metrics_bind.
+quickrelay_targets = []
+
+# Grafana's web assets must come from the official tarball (quickstack only
+# writes configs/provisioning/dashboards). See README "可观测栈" section.
+[grafana]
+bind = "127.0.0.1:3000"
+datasource_name = "QuickRelay Prometheus"
+datasource_url = "http://127.0.0.1:9095"
+admin_password = "change-me-grafana"

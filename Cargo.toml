@@ -9,6 +9,7 @@ members = [
     "crates/quickrelay-config",
     "crates/quickrelay-metrics",
     "crates/quickrelay-server",
+    "crates/quickstack",
 ]
 
 [workspace.package]
@@ -48,6 +49,7 @@ libc = "0.2"
 # --- quickrelay-server (assembly, CLI, config) -----------------------------
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -58,6 +60,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros",
 axum = "0.7"
 tower = "0.5"
 prometheus = "0.13"
+# --- quickstack orchestrator (one-click install, TiUP-style) ---------------
+ureq = { version = "2", features = ["tls"] }
+hex = "0.4"
+dirs = "5"
+anyhow = "1"
 
 # --- TLS (Stage 4, RFC 8326 / RFC 7635) -----------------------------------
 rustls = "0.23"
