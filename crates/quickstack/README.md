@@ -6,10 +6,18 @@ QuickStack 是仿 TiUP 的**两步一键安装**编排器，用于同时部署
 以及 Prometheus + Grafana 的**可观测栈**。
 
 ```
-Step 1  安装编排器本身          curl -fsSL .../install.sh | sh
+Step 1  安装编排器本身（无需版本号，永远装最新版）
+            curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh | sh
+
 Step 2a 安装组件二进制          quickstack component install quickrelay v0.4.0
                                 quickstack component install quickmeet  v0.3.0
 Step 2b 部署集群（拓扑+配置+systemd）  quickstack cluster deploy -f topology.toml
+```
+
+想锁定特定版本（而不是 latest）：
+
+```sh
+QUICKSTACK_VERSION=v0.4.0 sh -c "$(curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh)"
 ```
 
 QuickStack **不链接** QuickRelay/QuickMeet 的 crate，只编排它们的预编译二进制，

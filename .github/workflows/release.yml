@@ -182,9 +182,13 @@ jobs:
             - `wg_turn_proxy`: Lightweight UDP-to-TURN `ChannelData` proxy for WireGuard NAT traversal
             - `quickstack`: Linux one-click orchestrator (TiUP-style). Install the tool, then use it to install components + deploy a cluster.
 
-            ### Install quickstack (one-liner)
+            ### Install quickstack (one-liner, always latest — no version number needed)
             ```sh
-            curl -fsSL https://github.com/yejinlei/QuickRelay/releases/download/<version>/install.sh | sh
+            curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh | sh
+            ```
+            Pin a specific version instead:
+            ```sh
+            QUICKSTACK_VERSION=v0.4.0 sh -c "$(curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh)"
             ```
 
             ### Supported Platforms
