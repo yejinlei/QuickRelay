@@ -65,6 +65,11 @@ ureq = { version = "2", features = ["tls"] }
 hex = "0.4"
 dirs = "5"
 anyhow = "1"
+# Component tarballs (quickrelay/quickmeet/prometheus/grafana) are gzip
+# archives with a versioned top-level directory; quickstack extracts the
+# binary out of them, so it needs a pure-Rust gzip + tar reader.
+flate2 = "1"
+tar = "0.4"
 
 # --- TLS (Stage 4, RFC 8326 / RFC 7635) -----------------------------------
 rustls = "0.23"

@@ -33,8 +33,9 @@ pub enum ComponentCommand {
     Install {
         /// Component name: `quickrelay`, `quickmeet`, `prometheus`, or `grafana`.
         name: String,
-        /// Version tag, e.g. `v0.4.0`.
-        version: String,
+        /// Version tag, e.g. `v0.4.0`. Omit to install the latest release.
+        #[arg(value_name = "VERSION")]
+        version: Option<String>,
         /// Copy from a local file instead of downloading (offline / dev).
         #[arg(long)]
         file: Option<std::path::PathBuf>,

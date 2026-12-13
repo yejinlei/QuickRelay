@@ -9,8 +9,13 @@ QuickStack 是仿 TiUP 的**两步一键安装**编排器，用于同时部署
 Step 1  安装编排器本身（无需版本号，永远装最新版）
             curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh | sh
 
-Step 2a 安装组件二进制          quickstack component install quickrelay v0.4.0
-                                quickstack component install quickmeet  v0.3.0
+Step 2a 安装组件二进制（不写版本号 = 装最新版）
+                                quickstack component install quickrelay
+                                quickstack component install quickmeet
+                                quickstack component install prometheus
+                                quickstack component install grafana
+                                # 锁特定版本：
+                                quickstack component install quickrelay v0.4.0
 Step 2b 部署集群（拓扑+配置+systemd）  quickstack cluster deploy -f topology.toml
 ```
 
@@ -29,7 +34,7 @@ QuickStack **不链接** QuickRelay/QuickMeet 的 crate，只编排它们的预�
 |---|---|
 | `quickstack doctor` | 检查依赖（curl / root / systemd / 单元目录） |
 | `quickstack install` | 确认编排器自身安装位置（Step 1，一般由 install.sh 完成） |
-| `quickstack component install <name> <version> [--file \| --url \| --sha256]` | 安装组件到版本化存储 |
+| `quickstack component install <name> [<version>] [--file \| --url \| --sha256]` | 安装组件到版本化存储（省略版本号 = 装最新版） |
 | `quickstack component list` | 列出已安装组件版本 |
 | `quickstack cluster deploy -f topology.toml [--dry-run]` | 渲染配置+systemd 并启动集群 |
 | `quickstack cluster status [name]` | 查看集群状态（幂等记录） |
@@ -54,13 +59,23 @@ QuickStack **不链接** QuickRelay/QuickMeet 的 crate，只编排它们的预�
 ## 组件模型
 
 `component install` 支持 `quickrelay`、`quickmeet`、`prometheus`、`grafana` 四个组件，
-按顺序解析来源：
+**省略版本号即自动解析最新版**（每个组件从自己的发布源取 latest）。按顺序解析来源：
 1. `--file <local>` — 本地拷贝（开发/离线）
 2. `--url <url>` — 下载 + 可选 `--sha256` 校验
-3. 内置默认源 — GitHub Releases 占位（可配 `QUICKSTACK_URL`）
+3. 内置默认源 — 按组件特化（见下）
 
-> Prometheus / Grafana 官方二进制是**单文件**（`prometheus`、`grafana`），
-> 与两个业务组件一样装入 `<root>/components/<name>/<ver>/bin/<name>`。
+各组件的发布源与二进制名：
+
+| 组件 | latest 解析 | 默认下载 URL | tarball 内二进制 |
+|---|---|---|---|
+| `quickrelay` | GitHub API `yejinlei/QuickRelay` | `github.com/yejinlei/QuickRelay/releases/download/<ver>/quickrelay-<ver>-x86_64-unknown-linux-gnu.tar.gz` | `quickrelay` |
+| `quickmeet` | GitHub API `yejinlei/QuickMeet` | `github.com/yejinlei/QuickMeet/releases/download/<ver>/quickmeet-<ver>-x86_64-unknown-linux-gnu.tar.gz` | `qm-demo`（另含 `web/`+`config/` 资产，装入 `assets/`） |
+| `prometheus` | GitHub API `prometheus/prometheus` | `github.com/prometheus/prometheus/releases/download/<ver>/prometheus-<ver>.linux-amd64.tar.gz` | `prometheus` |
+| `grafana` | `grafana.com/api/grafana/versions/stable` | `dl.grafana.com/oss/release/grafana-<ver>.linux-amd64.tar.gz` | `grafana` |
+
+> quickstack 用**纯 Rust** 的 flate2+tar 从 gzip tarball 里抽出二进制，无需系统 `tar`。
+> prometheus/grafana 的官方二进制都是**单文件**，与两个业务组件一样装入
+> `<root>/components/<name>/<ver>/bin/<name>`。
 
 ## 拓扑 DSL
 

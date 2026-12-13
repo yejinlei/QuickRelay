@@ -44,7 +44,13 @@ fn main() -> Result<()> {
                 file,
                 url,
                 sha256,
-            } => component::install(&name, &version, file.as_deref(), url.as_deref(), sha256.as_deref())?,
+            } => component::install(
+                &name,
+                version.as_deref().unwrap_or(""),
+                file.as_deref(),
+                url.as_deref(),
+                sha256.as_deref(),
+            )?,
             cli::ComponentCommand::List => component::list()?,
         },
         cli::Command::Cluster(sub) => match sub {
