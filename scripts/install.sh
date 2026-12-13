@@ -10,7 +10,14 @@
 #   quickstack cluster deploy -f topology.toml
 #
 # Idempotent: re-running overwrites the binary and upgrades.
-set -euo pipefail
+#
+# POSIX-only on purpose: `curl ... | sh` runs this under the user's /bin/sh,
+# which on Debian/Ubuntu is dash (no `[[`, no `pipefail`). We deliberately keep
+# the body POSIX-sh compatible so it works under both dash and bash.
+#
+# Note: we do NOT self-bootstrap with `exec bash "$0"` — under a pipe, `$0` is
+# the fd of an already-consumed stream and would re-run an empty script.
+set -eu
 
 : "${QUICKSTACK_VERSION:=v0.4.0}"
 : "${QUICKSTACK_REPO:=https://github.com/yejinlei/QuickRelay}"
@@ -19,7 +26,6 @@ set -euo pipefail
 
 BIN_NAME="quickstack"
 ARCH="$(uname -m)"
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 
 case "$ARCH" in
   x86_64|amd64) TARGET_ARCH="x86_64-unknown-linux-gnu" ;;
@@ -37,14 +43,18 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "[1/3] downloading ${BIN_NAME} ${QUICKSTACK_VERSION}"
 curl -fsSL "$URL" -o "$TMP_DIR/${BIN_NAME}.tar.gz"
 
-if EXPECTED="$(curl -fsSL "$SHA_URL" 2>/dev/null || true)"; then
+# Strict sha256 verification. On mismatch (or unreadable checksum) fail loudly
+# instead of silently proceeding. POSIX test syntax, no `[[`.
+if curl -fsSL "$SHA_URL" -o "$TMP_DIR/${BIN_NAME}.sha256" 2>/dev/null; then
+  EXPECTED="$(awk '{print $1}' "$TMP_DIR/${BIN_NAME}.sha256")"
   GOT="$(sha256sum "$TMP_DIR/${BIN_NAME}.tar.gz" | awk '{print $1}')"
-  EXPECTED="$(echo "$EXPECTED" | awk '{print $1}')"
-  if [[ -n "$EXPECTED" && "$GOT" != "$EXPECTED" ]]; then
+  if [ -z "$EXPECTED" ] || [ "$GOT" != "$EXPECTED" ]; then
     echo "sha256 mismatch: got $GOT, expected $EXPECTED" >&2
     exit 1
   fi
   echo "[2/3] sha256 verified"
+else
+  echo "warning: could not fetch ${SHA_URL}; skipping sha256 verification" >&2
 fi
 
 tar -xzf "$TMP_DIR/${BIN_NAME}.tar.gz" -C "$TMP_DIR"

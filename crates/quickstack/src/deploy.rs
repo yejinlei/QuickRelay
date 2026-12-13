@@ -281,14 +281,23 @@ fn probe_health(topo: &Topology, node: &Node, role: &str) -> Result<bool> {
     }
 }
 
-fn which(cmd: &str) -> Option<String> {
-    for dir in std::env::var_os("PATH").map(|v| v.to_string_lossy().to_string()).into_iter() {
-        let cand = Path::new(&dir).join(cmd);
+/// Search a `PATH` value (colon-separated dirs) for `cmd`; returns its full path.
+///
+/// Splitting on `:` is the whole point — treating the whole PATH as one dir is
+/// the bug that made `quickstack doctor` report `curl: missing` on real hosts.
+fn which_in_path(path: &str, cmd: &str) -> Option<String> {
+    for dir in path.split(':') {
+        let cand = Path::new(dir).join(cmd);
         if cand.is_file() {
             return Some(cand.to_string_lossy().to_string());
         }
     }
     None
+}
+
+fn which(cmd: &str) -> Option<String> {
+    std::env::var_os("PATH")
+        .and_then(|v| which_in_path(&v.to_string_lossy(), cmd))
 }
 
 fn now_iso() -> String {
@@ -333,5 +342,25 @@ mod tests {
         let s = now_iso();
         assert!(s.contains("T"));
         assert!(s.contains("Z"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn which_in_path_splits_on_colon() {
+        // Regression: the whole PATH used to be treated as a single directory,
+        // so `doctor` reported `curl: missing` on hosts where curl was present.
+        // Colon-separated PATH is Unix semantics; this test only runs on Unix.
+        let dir = std::env::temp_dir().join("qs-which-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("curl");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("/nonexistent:{}:/usr/bin", dir.to_string_lossy());
+        let found = which_in_path(&path, "curl");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.as_deref(), Some(exe.to_str().unwrap()));
     }
 }
