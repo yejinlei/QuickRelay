@@ -134,23 +134,14 @@ fn download(url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Built-in default release source (GitHub Releases placeholder).
+/// Built-in default release source (GitHub Releases on the QuickRelay repo).
 fn default_download_url(name: &str, version: &str) -> String {
     format!(
-        "https://github.com/yejinlei/{}/releases/download/{}/{}-{}-x86_64-unknown-linux-gnu.tar.gz",
-        capitalized(name),
+        "https://github.com/yejinlei/QuickRelay/releases/download/{}/{}-{}-x86_64-unknown-linux-gnu.tar.gz",
         version,
         name,
         version
     )
-}
-
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
 }
 
 #[cfg(test)]

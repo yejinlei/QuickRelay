@@ -102,9 +102,58 @@ jobs:
           name: pkg-${{ matrix.target }}
           path: dist/*
 
+  # Build the quickstack orchestrator (Linux-only) as a self-contained tarball
+  # named to match scripts/install.sh's expectation:
+  #   quickstack-<ver>-<target>.tar.gz  ->  contains the `quickstack` binary
+  #   quickstack-<ver>-<target>.tar.gz.sha256
+  # The tarball top-level is a single file (not a directory), so `install.sh`
+  # can `tar -xzf` into a temp dir and find `quickstack` directly.
+  quickstack:
+    name: Build quickstack (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Build quickstack release binary
+        shell: bash
+        run: cargo build --release --target x86_64-unknown-linux-gnu --bin quickstack
+
+      - name: Package quickstack release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.tag }}"
+          fi
+          PKG="quickstack-${VERSION}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist"
+          cp "target/x86_64-unknown-linux-gnu/release/quickstack" "dist/${PKG}"
+          cp scripts/install.sh "dist/install.sh"
+          cd dist
+          tar -czf "${PKG}.tar.gz" "${PKG}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+          else
+            shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+          fi
+          rm -f "${PKG}"
+          ls -lh
+
+      - name: Upload quickstack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickstack-linux
+          path: dist/*
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, quickstack]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all platform artifacts
@@ -129,6 +178,12 @@ jobs:
             ### Included Binaries
             - `quickrelay`: High-performance STUN/TURN server (UDP/TCP/TLS, ChannelData, multi-instance scaling, built-in `/admin` console & Prometheus `/metrics`)
             - `wg_turn_proxy`: Lightweight UDP-to-TURN `ChannelData` proxy for WireGuard NAT traversal
+            - `quickstack`: Linux one-click orchestrator (TiUP-style). Install the tool, then use it to install components + deploy a cluster.
+
+            ### Install quickstack (one-liner)
+            ```sh
+            curl -fsSL https://github.com/yejinlei/QuickRelay/releases/download/<version>/install.sh | sh
+            ```
 
             ### Supported Platforms
             - **Linux x86_64** (`x86_64-unknown-linux-gnu`)

@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # QuickStack — Step 1: install the orchestrator binary.
 #
-# Usage:
-#   curl -fsSL <release>/install.sh | sh
+# One-line usage (TiUP-style, first step):
+#   curl -fsSL https://github.com/yejinlei/QuickRelay/releases/download/<ver>/install.sh | sh
 #
-# This mirrors TiUP's first step: install the tool itself, then use it to
-# install components + cluster. It is idempotent; re-running upgrades.
+# This installs the `quickstack` tool itself. Then use the tool to install
+# components (Step 2a) and deploy a cluster (Step 2b):
+#   quickstack component install quickrelay <ver>
+#   quickstack cluster deploy -f topology.toml
+#
+# Idempotent: re-running overwrites the binary and upgrades.
 set -euo pipefail
 
 : "${QUICKSTACK_VERSION:=v0.4.0}"
-: "${QUICKSTACK_REPO:=https://github.com/yejinlei/quickstack}"
+: "${QUICKSTACK_REPO:=https://github.com/yejinlei/QuickRelay}"
 : "${QUICKSTACK_INSTALL_DIR:=/usr/local/bin}"
 : "${QUICKSTACK_ROOT:=/opt/quickstack}"
 
@@ -20,10 +24,10 @@ OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "$ARCH" in
   x86_64|amd64) TARGET_ARCH="x86_64-unknown-linux-gnu" ;;
   aarch64|arm64) TARGET_ARCH="aarch64-unknown-linux-gnu" ;;
-  *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+  *) echo "unsupported arch: $ARCH (quickstack is Linux-only: x86_64 / aarch64)" >&2; exit 1 ;;
 esac
 
-# The release artifact naming must match component.rs default_download_url.
+# Artifact naming must match release.yml quickstack job and component.rs.
 URL="${QUICKSTACK_URL:-$QUICKSTACK_REPO/releases/download/$QUICKSTACK_VERSION/${BIN_NAME}-${QUICKSTACK_VERSION}-${TARGET_ARCH}.tar.gz}"
 SHA_URL="${URL}.sha256"
 
