@@ -133,16 +133,18 @@ jobs:
           fi
           PKG="quickstack-${VERSION}-x86_64-unknown-linux-gnu"
           mkdir -p "dist"
-          cp "target/x86_64-unknown-linux-gnu/release/quickstack" "dist/${PKG}"
+          # install.sh extracts the tarball and expects a top-level file named
+          # exactly `quickstack` (the bare binary), so package it as such.
+          cp "target/x86_64-unknown-linux-gnu/release/quickstack" "dist/quickstack"
           cp scripts/install.sh "dist/install.sh"
           cd dist
-          tar -czf "${PKG}.tar.gz" "${PKG}"
+          tar -czf "${PKG}.tar.gz" "quickstack"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
           else
             shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
           fi
-          rm -f "${PKG}"
+          rm -f quickstack
           ls -lh
 
       - name: Upload quickstack artifact
