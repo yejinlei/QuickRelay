@@ -874,7 +874,7 @@ alternate_server = "10.0.0.11:3478"</code></pre>
 flowchart LR
   subgraph NODE_A["节点 A（公网 / 内网）"]
     WGA["WireGuard<br/>Endpoint=127.0.0.1:51821"]
-    PA["wg-turn-proxy<br/>--listen 127.0.0.1:51821<br/>--turn <server>:3478"]
+    PA["wg-turn-proxy<br/>--listen 127.0.0.1:51821<br/>--turn &lt;server&gt;:3478"]
   end
   subgraph SERVER["QuickRelay 公网节点"]
     QR["relay_ip + relay_advertise_ip<br/>3478/udp · 5349/tls · 49152-57000"]

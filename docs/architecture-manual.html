@@ -931,7 +931,7 @@ flowchart TD
   S2["② 静态用户表<br/>users = [user:password]"]
   S3["③ Ephemeral<br/>HMAC-SHA1 timestamp:user"]
   S4["④ StaticKey<br/>RFC 6061"]
-  NT["NonceManager<br/>59B <ts>.<inst>.<seq>.<mac>"]
+  NT["NonceManager<br/>59B &lt;ts&gt;.&lt;inst&gt;.&lt;seq&gt;.&lt;mac&gt;"]
   MAC["HMAC-SHA1/256<br/>subtle::ConstantTimeEq"]
   ERR["401 / 420 Stale Nonce / 438"]
   R --> LK
@@ -1092,7 +1092,7 @@ flowchart LR
       CHK -- "重叠" --> FATAL["FATAL 退出<br/>不部分生效"]
       CHK -- "不重叠" --> OK["正常启动<br/>PortPool 预填充区间"]
     end
-    POOL["PortPool<br/>VecDeque<u16> FIFO · O(1)<br/>pop_front 升序 · push_back 释放"]
+    POOL["PortPool<br/>VecDeque&lt;u16&gt; FIFO · O(1)<br/>pop_front 升序 · push_back 释放"]
     OK --> POOL
 </div>
     <p class="diag-cap">图 13.4 · 端口段启动自检：peer_relay_ranges 与本实例区间重叠即 FATAL 退出，PortPool 预填充保证 O(1) 分配</p>
