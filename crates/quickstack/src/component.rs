@@ -195,10 +195,13 @@ pub fn resolve_latest(name: &str) -> Result<String> {
 fn default_source(spec: &ComponentSpec, version: &str) -> Result<(String, Option<String>)> {
     let tgt = target();
     if let Some(repo) = spec.repo {
-        // GitHub assets use the version WITHOUT a leading 'v' in the file name
-        // (e.g. prometheus-3.17.0.linux-amd64.tar.gz), but the *download path*
-        // keeps the tag verbatim. We normalise the tag for the filename.
-        let file_ver = version.trim_start_matches('v');
+        // Asset naming differs by repo. quickrelay/quickmeet (yejinlei repos)
+        // keep the leading 'v' in the file name (quickrelay-v0.4.0-...tar.gz);
+        // prometheus strips it (prometheus-3.17.0.linux-amd64.tar.gz).
+        let file_ver = match spec.dir_name {
+            "prometheus" => version.trim_start_matches('v').to_string(),
+            _ => version.to_string(),
+        };
         let asset = match spec.dir_name {
             "quickrelay" | "quickmeet" => format!("{}-{}-{}.tar.gz", spec.dir_name, file_ver, tgt),
             "prometheus" => format!("prometheus-{}.linux-amd64.tar.gz", file_ver),
@@ -415,8 +418,29 @@ mod tests {
     }
 
     #[test]
-    fn strip_v_for_filename() {
-        assert_eq!("v3.17.0".trim_start_matches('v'), "3.17.0");
-        assert_eq!("3.17.0".trim_start_matches('v'), "3.17.0");
+    fn asset_names_keep_or_strip_v() {
+        let relay = known_component("quickrelay").unwrap();
+        let meet = known_component("quickmeet").unwrap();
+        let prom = known_component("prometheus").unwrap();
+        // yejinlei repos keep the leading 'v' in the asset file name.
+        assert_eq!(
+            default_source(relay, "v0.4.0").unwrap().0,
+            "https://github.com/yejinlei/QuickRelay/releases/download/v0.4.0/quickrelay-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            default_source(meet, "v0.1.0").unwrap().0,
+            "https://github.com/yejinlei/QuickMeet/releases/download/v0.1.0/quickmeet-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        // prometheus strips the leading 'v' (prometheus-3.17.0.linux-amd64.tar.gz).
+        assert_eq!(
+            default_source(prom, "v3.17.0").unwrap().0,
+            "https://github.com/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz"
+        );
+        // grafana: version has no leading 'v' already; tarball from dl.grafana.com.
+        let graf = known_component("grafana").unwrap();
+        assert_eq!(
+            default_source(graf, "13.4.0").unwrap().0,
+            "https://dl.grafana.com/oss/release/grafana-13.4.0.linux-amd64.tar.gz"
+        );
     }
 }
