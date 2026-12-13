@@ -40,6 +40,8 @@
   .ok-box { background:rgba(34,197,94,.08); border-left:3px solid var(--ok); padding:10px 14px; border-radius:4px; margin:14px 0; font-size:13.5px; }
   a { color:var(--accent); }
   .num-head { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; border-radius:50%; background:var(--accent); color:#070d1a; font-weight:700; font-size:14px; margin-right:10px; }
+  .mermaid { text-align:center; margin:8px 0 14px; }
+  .diag-cap { text-align:center; color:var(--muted); font-size:12.5px; margin:2px 0 18px; }
 </style>
 </head>
 <body>
@@ -233,6 +235,8 @@ journalctl -u quickrelay -f</code></pre>
   <tr><td><code>bearer_token</code></td><td>未设置</td><td>String?</td><td><code>Authorization: Bearer XXX</code> 鉴权</td></tr>
   <tr><td><code>hmac_secret</code></td><td>未设置</td><td>String?</td><td>HMAC-SHA256 签名鉴权</td></tr>
   <tr><td><code>hmac_max_skew_secs</code></td><td><code>30</code></td><td>u64</td><td>HMAC 时间戳最大时钟偏移</td></tr>
+  <tr><td><code>ephemeral_secret</code></td><td>未设置</td><td>String?</td><td>签发临时 TURN 凭证（<code>POST /api/v1/credentials</code>）的共享密钥；缺省回退用 <code>auth.static_auth_secret</code></td></tr>
+  <tr><td><code>realm</code></td><td>未设置</td><td>String?</td><td>签发凭证时回显给客户端的 <code>REALM</code>；缺省回退用 <code>auth.realm</code>，多租户可在此指定独立 realm</td></tr>
 </tbody>
 </table>
 
@@ -286,6 +290,28 @@ journalctl -u quickrelay -f</code></pre>
 <p><strong>痛点</strong>：跨园区、分支机构或居家办公接入私有化 SFU 时，多层对称 NAT 阻隔导致音视频黑屏；合规上禁止使用公网第三方 TURN 或 GPL 组件。</p>
 
 <p><strong>拓扑</strong>：<code>Client → QuickRelay (多实例) → QuickMeet SFU</code>。QuickMeet 根据各 QuickRelay 实例的 <code>/readyz</code> 与 <code>/metrics</code> 动态挑选最低负载节点，下发 Ephemeral 凭证（RFC 8489）。</p>
+
+<div class="mermaid">
+flowchart LR
+  subgraph CLI["客户端（办公网 / 居家 / 分支园区）"]
+    C1["PC 办公网"]
+    C2["居家宽带"]
+    C3["分支园区"]
+  end
+  subgraph QR["QuickRelay 集群 · Share-Nothing 多实例"]
+    Q1["实例 1<br/>192.168.0.10"]
+    Q2["实例 2<br/>192.168.0.11"]
+    Q3["实例 3<br/>192.168.0.12"]
+  end
+  SFU["QuickMeet SFU<br/>混流 + 转码"]
+  C1 -->|"turns:443"| Q1
+  C2 -->|"turns:443"| Q2
+  C3 -->|"turns:443"| Q3
+  Q1 -->|"relay UDP"| SFU
+  Q2 -->|"relay UDP"| SFU
+  Q3 -->|"relay UDP"| SFU
+</div>
+<p class="diag-cap">图 1 · 政企私有化视频会议：客户端经 QuickRelay 集群中继到 QuickMeet SFU，SFU 负责混流</p>
 
 <p><strong>配置要点</strong>：</p>
 <ul>
@@ -378,6 +404,20 @@ alternate_server = "192.168.0.11:3478"</code></pre>
   <p><strong>设计原则</strong>：<code>alternate_server</code> 是一个<strong>硬编码目标</strong>，不是负载均衡器。它的角色是"失败转移"，不是"流量切分"。真正的主动负载选路靠的是 QuickMeet SFU 侧 —— SFU 在 Allocate 之前先查两个节点的 <code>/readyz</code>，哪台空闲率高就连哪台。<code>alternate_server</code> 是 SFU 没来得及做预判时的<strong>兜底路径</strong>。</p>
 </div>
 
+<div class="mermaid">
+sequenceDiagram
+  autonumber
+  participant SFU as QuickMeet SFU
+  participant A as 节点 A（过载）
+  participant B as 节点 B（空闲）
+  SFU->>A: TURN Allocate
+  A-->>SFU: 300 Try Alternate<br/>ALTERNATE-SERVER = 节点B
+  SFU->>B: 重新发送 Allocate
+  B-->>SFU: 200 OK<br/>XOR-RELAYED-ADDRESS
+  Note over A,B: 存量会话不受影响，仅新分配被重定向
+</div>
+<p class="diag-cap">图 1.5 · 两节点集群：节点 A 过载时返回 300 Try Alternate，客户端自动向节点 B 重发 Allocate</p>
+
 <h4>两节点集群部署（端口段互斥 + 双向 alternate）</h4>
 <p>Share-Nothing 架构，节点间<strong>不共享状态</strong>。每个节点各自维护 Allocation 表、端口池、用户带宽桶，互不干扰。关键配置：</p>
 
@@ -455,6 +495,23 @@ curl -X DELETE http://192.168.0.10:18081/api/v1/drain</code></pre>
 
 <p><strong>客户端 ICE</strong>：<code>turns:relay.corp.local:443?transport=tcp</code>，浏览器自动走 TLS + ALPN <code>stun.turn</code>。</p>
 
+<div class="mermaid">
+sequenceDiagram
+  autonumber
+  participant C as 企业内网客户端
+  participant F as 防火墙（仅放行 TCP 443）
+  participant Q as QuickRelay TLS 监听
+  C->>F: TCP 443 · TLS ClientHello<br/>ALPN = stun.turn
+  F->>Q: 转发握手
+  Q-->>F: TLS ServerHello + 证书
+  F-->>C: 握手完成（TLS 1.3）
+  C->>Q: TURN Allocate (over TLS)
+  Q-->>C: 200 OK + XOR-RELAYED-ADDRESS
+  C->>Q: ChannelBind
+  Q-->>C: ChannelData（4B 头，音视频）
+</div>
+<p class="diag-cap">图 2 · 严格企业防火墙：UDP 全封禁下，媒体经 TLS 443 隧道（ALPN stun.turn）走 TURN 中继</p>
+
 <p><strong>配置要点</strong>：</p>
 <ul>
   <li>TLS 监听独立端口（避免与 3478 UDP 混淆）</li>
@@ -492,6 +549,20 @@ static_auth_secret = "change-me"</code></pre>
 
 <p><strong>方案</strong>：使用 QuickRelay 内置的 <code>wg_turn_proxy</code>（RFC 8656 ChannelData 零拷贝封装）将 WireGuard UDP 流量桥接到 QuickRelay relay socket，MTU 1380 预留 4 字节开销。</p>
 
+<div class="mermaid">
+flowchart LR
+  WG_A["WireGuard Peer A<br/>10.100.0.1/24"]
+  P_A["wg_turn_proxy A<br/>本地 127.0.0.1:51821"]
+  QR["QuickRelay relay<br/>192.168.0.10:49152"]
+  P_B["wg_turn_proxy B<br/>本地 127.0.0.1:51821"]
+  WG_B["WireGuard Peer B<br/>10.100.0.2/24"]
+  WG_A -->|"UDP 51820"| P_A
+  P_A -->|"TURN ChannelData"| QR
+  QR -->|"relay UDP"| P_B
+  P_B -->|"UDP 51820"| WG_B
+</div>
+<p class="diag-cap">图 3 · WireGuard 异地组网：两端各跑一个 wg_turn_proxy，经同一 QuickRelay relay 建立隧道</p>
+
 <pre><code># 中继服务器（同 QuickRelay 或独立）
 ./wg_turn_proxy \
   --turn-server 192.168.0.10:3478 \
@@ -519,12 +590,54 @@ PersistentKeepalive = 25
 <h3><span class="num-head">4</span>无人机 / 工业机器人 4G/5G 视频回传 + SSRF 防护</h3>
 <p><strong>痛点</strong>：户外巡检设备经蜂窝网络回传高清 RTP 视频流到内网 AI 视觉中心，无固定公网 IP；同时暴露 TURN 端口必须防 SSRF。</p>
 
+<div class="mermaid">
+flowchart LR
+  UAV["无人机 / 机器人<br/>4G/5G · RTP H.264"]
+  ACL{"ACL 白名单<br/>/api/v1/acl"}
+  SSRF{"SSRF 防护<br/>拦截内网敏感段"}
+  RL["relay socket<br/>max_bps 限流"]
+  VID["AI 视觉中心"]
+  DROP["丢弃<br/>dropped_packets++"]
+  UAV -->|"TURN Allocate"| ACL
+  ACL -- "命中白名单" --> SSRF
+  SSRF -- "目标非内网段" --> RL
+  RL --> VID
+  SSRF -- "目标 169.254/127/::1" --> DROP
+</div>
+<p class="diag-cap">图 4 · 无人机回传：先过 ACL 白名单，再过 SSRF 网段拦截，最后限速转发到视觉中心</p>
+
 <p><strong>配置要点</strong>：</p>
 <ul>
   <li>QuickRelay 内置 SSRF 防护（默认拦截 <code>169.254.0.0/16</code> / <code>127.0.0.0/8</code> / <code>::1</code> 等敏感网段）</li>
   <li>启用 <code>/api/v1/acl</code> 动态 IP 白名单，仅允许巡检终端公网出口段</li>
   <li><code>max_bps</code> 限制每 Allocation 带宽，单巡检终端约 5-10 Mbps</li>
 </ul>
+
+<pre><code># /etc/quickrelay/config.toml — 视觉中心侧服务器
+[server]
+listening_ip = ["0.0.0.0"]
+listening_port = 3478
+workers = 4
+
+[turn]
+relay_ip = "10.0.0.20"            # 视觉中心内网可直达的中继 IP
+relay_advertise_ip = "120.48.95.95" # 1:1 NAT 云 EIP（无人机能看到）
+min_port = 49152
+max_port = 51000
+max_bps = 1_250_000               # 单 Allocation ≈ 10 Mbps
+max_bps_per_user_total = 5_000_000 # 单终端聚合 ≤ 40 Mbps
+max_allocations_per_user = 2      # 一主一备
+
+[auth]
+realm = "vision"
+static_auth_secret = "CHANGE_ME_DEVICE_SHARED"
+user_quota = 200
+
+[rest]
+bind_addr = "127.0.0.1:9090"       # 控制面不暴露公网
+api_key = "CHANGE_ME_ADMIN"
+# 启动后：POST /api/v1/acl 下发终端白名单（见下方 curl）
+# 内置 SSRF 防护默认拦截 169.254/127/::1 等敏感段，无需额外配置</code></pre>
 
 <pre><code># 一键下发 ACL（巡检终端 IP 白名单）
 curl -X POST http://127.0.0.1:9090/api/v1/acl \
@@ -546,6 +659,22 @@ curl -X PATCH http://127.0.0.1:9090/api/v1/config/max_bps \
 <p><strong>痛点</strong>：业务高峰需临时扩容，或夜间升级单台 TURN 节点时不能掐断正在进行的音视频会议。</p>
 
 <p><strong>落地方案</strong>：</p>
+
+<div class="mermaid">
+sequenceDiagram
+  autonumber
+  participant LB as 客户端 / QuickMeet SFU
+  participant B as 节点 B（灰度升级）
+  participant M as 运维
+  M->>B: POST /api/v1/drain
+  B-->>M: readyz → 503 · 新 Allocate → 300
+  LB->>B: TURN Allocate
+  B-->>LB: 300 Try Alternate（转向其它节点）
+  Note over B,M: 存量会话继续，等待 active_allocations → 0
+  M->>B: systemctl restart（新版本 binary）
+  B-->>M: readyz → 200 OK · 重新接流
+</div>
+<p class="diag-cap">图 5 · 无损灰度维护：先 drain 摘除新流量，存量自然过期后再升级，全程不掐断会议</p>
 <ol style="padding-left:24px;list-style:decimal;">
   <li>新版本 binary 编译后 <code>systemd reload</code> → 不影响存量 Allocation（状态表在内存中保留）</li>
   <li>灰度节点先 <code>POST /api/v1/drain</code>：<code>/readyz</code> → 503 摘除新流量；新 Allocate 返回 300 重定向</li>
@@ -571,6 +700,21 @@ curl http://10.0.0.11:9090/readyz
 <div class="sc-card">
 <h3><span class="num-head">6</span>本地联调 / 冒烟测试</h3>
 <p>最简命令行跑起来 QuickRelay，不需要 TOML：</p>
+
+<div class="mermaid">
+flowchart TD
+  S1["① cargo build --release --bin quickrelay"]
+  S2["② ./quickrelay --listening-port 3478"]
+  S3["③ Python STUN Binding 冒烟<br/>断言 type == 0x0101"]
+  S4["④ cargo test --release perf_and_ffmpeg"]
+  S5["⑤ cargo test rfc6062_connect_e2e"]
+  S6["⑥ cargo test rfc6062_tcp_data_e2e"]
+  S1 --> S2 --> S3
+  S3 --> S4
+  S3 --> S5
+  S3 --> S6
+</div>
+<p class="diag-cap">图 6 · 本地冒烟测试流程：裸跑 → STUN 冒烟 → 性能与 RFC 6062 协议分发验证</p>
 
 <pre><code># 仅 STUN Binding（纯冒烟）
 ./quickrelay --listening-port 3478
@@ -601,7 +745,252 @@ cargo test -p quickrelay-server --test rfc6062_tcp_data_e2e -- --nocapture</code
 </div>
 
 <!-- ═══════════════════════════════════════════════════════════════════ -->
-<h2>七、监控与告警</h2>
+<h2>七、生产公网部署</h2>
+
+<p>把 QuickRelay 从 <code>127.0.0.1</code> 冒烟推向公网，核心是 <strong>四件事</strong>：正确填 <code>relay_ip / relay_advertise_ip</code>、放行正确的端口段、挂 TLS 证书、多实例时把端口段写进 <code>peer_relay_ranges</code> 做启动自检。本节给出从云主机买起到双实例灰度上线的一整套可复制命令。</p>
+
+<div class="mermaid">
+flowchart LR
+  subgraph CLOUD["云主机 / 裸金属（网卡视角）"]
+    NIC["内网网卡 IP<br/>如 192.168.1.10"]
+    EIP["公网 EIP / 1:1 NAT<br/>如 203.0.113.10"]
+  end
+  subgraph CFG["TOML 配置（唯一容易填错的地方）"]
+    R1["turn.relay_ip = 内网网卡 IP<br/>（bind 必须能成功）"]
+    R2["turn.relay_advertise_ip = EIP<br/>（XOR-RELAYED-ADDRESS 用）"]
+    SG["安全组放行<br/>UDP/TCP 3478 · TCP 5349<br/>UDP relay 端口段 49152-57000"]
+  end
+  NIC --> R1
+  EIP --> R2
+</div>
+<p class="diag-cap">图 7 · 公网地址三元组：relay_ip 绑定网卡、relay_advertise_ip 对外宣告、安全组放行三段</p>
+
+<h3>7.1 云主机安全组 / 防火墙放行清单</h3>
+<table>
+<thead><tr><th>方向</th><th>协议</th><th>端口 / 范围</th><th>用途</th><th>是否必须</th></tr></thead>
+<tbody>
+  <tr><td>入站</td><td>UDP</td><td>3478</td><td>STUN Binding / TURN UDP 控制</td><td>是</td></tr>
+  <tr><td>入站</td><td>TCP</td><td>3478</td><td>TURN over TCP / ICE-TCP</td><td>是（若开 TCP）</td></tr>
+  <tr><td>入站</td><td>TCP</td><td>5349</td><td>TURN over TLS（ALPN stun.turn）</td><td>是（若开 TLS）</td></tr>
+  <tr><td>入站</td><td>UDP</td><td>49152–57000</td><td><strong>Relay 中继端口段</strong>（实际媒体）</td><td>是</td></tr>
+  <tr><td>入站</td><td>TCP</td><td>9090</td><td>控制面 REST / 指标（<strong>建议仅内网</strong>）</td><td>否（内网）</td></tr>
+  <tr><td>入站</td><td>TCP</td><td>51821</td><td>仅 wg-turn-proxy 本地回环</td><td>否</td></tr>
+</tbody>
+</table>
+<pre><code># iptables（若不用云安全组）
+iptables -A INPUT -p udp --dport 3478 -j ACCEPT
+iptables -A INPUT -p tcp --dport 3478 -j ACCEPT
+iptables -A INPUT -p tcp --dport 5349 -j ACCEPT
+iptables -A INPUT -p udp --dport 49152:57000 -j ACCEPT
+iptables -A INPUT -i lo -j ACCEPT   # wg-turn-proxy 回环</code></pre>
+
+<h3>7.2 网卡直接持有公网 IP（无 NAT）</h3>
+<p>云主机或裸机网卡上就是公网地址（如 203.0.113.10），此时 <code>relay_ip</code> 直接填它，<strong>不要</strong>设 <code>relay_advertise_ip</code>：</p>
+<pre><code>[turn]
+relay_ip = "203.0.113.10"      # 就是公网网卡地址
+# relay_advertise_ip 不填 —— 客户端拿到的 XOR-RELAYED-ADDRESS 直接可连</code></pre>
+
+<h3>7.3 云服务器 EIP / 1:1 NAT（最常见）</h3>
+<p>网卡只有内网 IP（如 192.168.1.10），公网由 EIP 映射。此时 <code>relay_ip</code> 必须填<strong>内网网卡地址</strong>（否则 <code>bind()</code> 失败，Allocate 直接 508），对外用 <code>relay_advertise_ip</code> 宣告 EIP：</p>
+<pre><code>[turn]
+relay_ip = "192.168.1.10"          # 必须能 bind 的内网地址
+relay_advertise_ip = "203.0.113.10" # EIP，写入 XOR-RELAYED-ADDRESS
+min_port = 49152
+max_port = 57000</code></pre>
+<div class="tip"><strong>为什么客户端用 EIP 也能到 relay？</strong> EIP 映射到网卡后，目标端口 49152–57000 的入站 UDP 会 DNAT 到 <code>192.168.1.10:同一端口</code>，因此 relay socket 只 bind 内网地址即可，无需额外配置。</div>
+
+<h3>7.4 TLS 证书（TURN over TLS，端口 5349）</h3>
+<p>用 Let's Encrypt 签发 <code>turn.example.com</code> 证书，配置 <code>tls.enabled=true</code> + <code>cert_path/key_path</code>：</p>
+<pre><code># 1) 签发（certbot，DNS 指向本机 80）
+certbot certonly --standalone -d turn.example.com
+# 产物：/etc/letsencrypt/live/turn.example.com/{fullchain.pem,privkey.pem}
+
+# 2) 拷贝并收紧权限
+mkdir -p /etc/quickrelay
+cp /etc/letsencrypt/live/turn.example.com/fullchain.pem /etc/quickrelay/cert.pem
+cp /etc/letsencrypt/live/turn.example.com/privkey.pem /etc/quickrelay/key.pem
+chmod 600 /etc/quickrelay/key.pem
+chown quickrelay:quickrelay /etc/quickrelay/*.pem
+
+# 3) TOML
+[tls]
+enabled = true
+tls_listening_port = 5349
+tls_min_version = "1.3"
+cert_path = "/etc/quickrelay/cert.pem"
+key_path  = "/etc/quickrelay/key.pem"</code></pre>
+<div class="warn-box"><strong>证书热重载</strong>：QuickRelay 通过 <code>TlsReloader</code> 检测 <code>cert_path/key_path</code> 的 mtime 变化自动重载，无需重启进程；续期脚本只需 <code>cp</code> 覆盖 PEM 即可。</div>
+
+<h3>7.5 生产 systemd 单元（含资源上限）</h3>
+<pre><code># /etc/systemd/system/quickrelay.service
+[Unit]
+Description=QuickRelay STUN/TURN server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=quickrelay
+Group=quickrelay
+ExecStart=/usr/local/bin/quickrelay --config /etc/quickrelay/config.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# 绑定 3478/5349 需要 root 或 CAP_NET_BIND_SERVICE；relay 端口段需非特权即可
+
+[Install]
+WantedBy=multi-user.target
+
+systemctl daemon-reload && systemctl enable --now quickrelay</code></pre>
+
+<h3>7.6 双实例集群（端口段隔离 + 300 重定向）</h3>
+<p>两台实例 <code>10.0.0.11</code> / <code>10.0.0.12</code>，各自独占一段 relay 端口，并把对方端口段写进 <code>peer_relay_ranges</code> 让启动自检保证不重叠：</p>
+<pre><code># 实例 A config.toml
+[server]
+instance_id = "quickrelay-a"
+[ turn ]
+relay_ip = "10.0.0.11"
+min_port = 49152
+max_port = 57000
+peer_relay_ranges = [[57001, 65000]]   # 实例 B 的端口段
+alternate_server = "10.0.0.12:3478"    # 满载 → 300 Try Alternate
+
+# 实例 B config.toml
+[server]
+instance_id = "quickrelay-b"
+[turn]
+relay_ip = "10.0.0.12"
+min_port = 57001
+max_port = 65000
+peer_relay_ranges = [[49152, 57000]]   # 实例 A 的端口段
+alternate_server = "10.0.0.11:3478"</code></pre>
+<div class="tip"><strong>端口段为什么必须互斥？</strong> relay socket 由每实例独立 <code>bind()</code>，若两实例同绑一段端口，内核四元组可能冲突导致随机丢包；QuickRelay 启动时用 <code>peer_relay_ranges</code> 严格重叠检查，发现重叠<strong>直接 FATAL 退出</strong>，不部分生效。</div>
+
+<h3>7.7 wg-turn-proxy 公网拓扑（WireGuard 穿透）</h3>
+<p>每台 WireGuard 节点跑 <code>wg-turn-proxy</code> 把裸 WireGuard 报文封装成 ChannelData 送到 QuickRelay，节点间经 TURN 中继互通：</p>
+<div class="mermaid">
+flowchart LR
+  subgraph NODE_A["节点 A（公网 / 内网）"]
+    WGA["WireGuard<br/>Endpoint=127.0.0.1:51821"]
+    PA["wg-turn-proxy<br/>--listen 127.0.0.1:51821<br/>--turn <server>:3478"]
+  end
+  subgraph SERVER["QuickRelay 公网节点"]
+    QR["relay_ip + relay_advertise_ip<br/>3478/udp · 5349/tls · 49152-57000"]
+  end
+  subgraph NODE_B["节点 B"]
+    PB["wg-turn-proxy B"]
+    WGB["WireGuard B"]
+  end
+  WGA --> PA
+  PB --> WGB
+  PA -- "ChannelData（TURN 中继）" --> QR
+  QR --> PB
+</div>
+<p class="diag-cap">图 8 · WireGuard 异地组网：本地 wg-turn-proxy 封装 ChannelData，跨公网经 QuickRelay 中继</p>
+
+<h3>7.8 临时凭证接入（WebRTC Ephemeral，两种方式）</h3>
+<p><strong>临时凭证</strong>（coturn 的 <code>static-auth-secret</code> / RFC 8489 Ephemeral 约定）让客户端无需在配置里预置静态账号即可短时接入 TURN。用户名形如 <code>&lt;过期时间戳&gt;:&lt;用户&gt;</code>，密码由共享密钥推导；服务器按 <code>key = MD5(user:realm:password)</code> 做长期凭证校验，过期即拒（<code>ExpiredCredential</code>）。QuickRelay 支持<strong>两种签发方式并存</strong>：客户端自签 与 服务端 REST 签发。</p>
+
+<div class="mermaid">
+flowchart LR
+  SECRET["共享密钥 static_auth_secret"]
+  SEC2["HMAC-SHA1 secret,username"]
+  subgraph PATHA
+    UA["方式 A 客户端自签"]
+    UA2["用户名为 过期时间戳 与 用户名 拼接"]
+    UA3["密码为 base64 编码的 HMAC-SHA1"]
+    CA["客户端直连 TURN 5349 与 3478"]
+  end
+  subgraph PATHB
+    SIGN["方式 B 服务端 REST 签发"]
+    SIGN2["信令层调用 credentials 接口"]
+    SIGN3["Bearer 令牌鉴权"]
+    UB["服务端拼接用户名并推导密码"]
+    CB["客户端拿到凭证后连 TURN"]
+  end
+  SECRET --> SEC2
+  SEC2 --> UA3
+  SEC2 --> UB
+  UA --> UA2 --> UA3 --> CA
+  SIGN --> SIGN2 --> SIGN3 --> UB --> CB
+  CA ~~~ CB
+</div>
+<p class="diag-cap">图 9 · 临时凭证两种签发路径：共享密钥驱动客户端自签与服务端 REST 签发，产出的密码等价</p>
+
+<h4>方式 A：客户端自签（coturn <code>use-auth-secret</code> 约定）</h4>
+<p>适合不想暴露控制面、或信令层已持有共享密钥的场合。客户端自行拼用户名并推导密码：</p>
+<pre><code># TOML —— 只需这一个密钥，同时供方式 A/B 使用（rest.ephemeral_secret 缺省继承它）
+[auth]
+realm = "quickrelay"
+static_auth_secret = "替换为 48 字节随机 hex"
+
+# —— 客户端签发（Bash 示例）——
+username="$(($(date +%s)+600)):myuser"        # 600 秒后过期
+password=$(printf '%s' "$username" | openssl dgst -sha1 -hmac "$STATIC_AUTH_SECRET" -binary | base64)
+# username=1797153359:myuser  password=Qr8WLlSm7lZNOIDrxMcuJax4eyo=
+# 客户端连 TURN 时用 (username, password)，realm 用配置里的 realm</code></pre>
+
+<h4>方式 B：服务端 REST 签发（密钥不落客户端）</h4>
+<p>信令层调用控制面 <code>POST /api/v1/credentials</code>，由服务端拼过期时间戳并推导密码，客户端只拿到结果，<strong>共享密钥只存在于服务器与信令层之间</strong>：</p>
+<pre><code># TOML —— 开启 REST；bind_addr 默认仅回环，公网不可达（可用 SSH 隧道或同内网调用）
+[rest]
+enabled = true
+bind_addr = "127.0.0.1:8081"        # 保持仅回环，如需外部调用请走内网/隧道
+bearer_token = "替换为 48 字节随机 hex"
+# ephemeral_secret 不填 → 自动继承 [auth] static_auth_secret（main.rs 逻辑）
+
+# —— 信令层签发（curl 示例）——
+curl -s -X POST http://127.0.0.1:8081/api/v1/credentials \
+  -H "Authorization: Bearer $BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"myuser","ttl":600}'
+# 返回：{"username":"1797153359:myuser","password":"Qr8WLlSm7lZNOIDrxMcuJax4eyo=","realm":"quickrelay","ttl":600}</code></pre>
+
+<div class="mermaid">
+sequenceDiagram
+  autonumber
+  participant CL as 客户端 与 信令层
+  participant RS as QuickRelay REST 控制面
+  participant TU as QuickRelay TURN 服务器
+  participant PE as 对端 Peer
+
+  Note over CL,RS: 方式 A 客户端自签（coturn use-auth-secret 约定）
+  CL->>CL: username = expiry 与 user 拼接
+  CL->>CL: password = base64 HMAC-SHA1 secret username
+
+  Note over CL,RS: 方式 B 服务端 REST 签发（密钥不落客户端）
+  CL->>RS: POST credentials 接口
+  RS->>RS: Bearer 令牌鉴权
+  RS-->>CL: 返回 username password realm ttl
+
+  CL->>TU: Allocate 请求 REQUESTED-TRANSPORT UDP
+  TU-->>CL: 401 Unauthorized 挑战 NONCE REALM
+
+  CL->>CL: key 为 MD5 user realm password
+
+  CL->>TU: Allocate USERNAME REALM NONCE MESSAGE-INTEGRITY
+  TU-->>CL: 200 Success XOR-RELAYED-ADDRESS
+
+  CL->>TU: ChannelData Send 媒体载荷
+  TU->>PE: 转发 UDP 到对端
+  PE-->>TU: 对端回包
+  TU-->>CL: ChannelData 回传客户端
+</div>
+<p class="diag-cap">图 10 · 临时凭证接入时序：先以两种方式之一取得凭证，再经 401 挑战完成认证 Allocate，最后中继媒体</p>
+
+<h4>关键注意点</h4>
+<ul>
+  <li><strong>密码公式</strong>（源码权威）：<code>password = base64(HMAC-SHA1(secret, username))</code>，见 <code>quickrelay-auth/src/key.rs</code>；TURN 侧再按 <code>MD5(user:realm:password)</code> 派生密钥。方式 A/B 产出的密码<strong>完全等价</strong>（已实机交叉验证 MATCH）。</li>
+  <li><strong>过期</strong>：服务器解析 <code>&lt;expiry&gt;:user</code> 的时间戳，<code>expiry &lt; now</code> 即返回 <code>ExpiredCredential</code>；<code>ttl</code> 只控制签发时的过期时间。</li>
+  <li><strong>realm 一致性</strong>：客户端必须用与服务器一致的 realm（方式 A 用 <code>[auth].realm</code>；方式 B 可被 <code>[rest].realm</code> 覆盖，缺省继承）。realm 不符 → 401 挑战失败。</li>
+  <li><strong>安全</strong>：<code>static_auth_secret</code> 与 <code>bearer_token</code> 属敏感凭据，勿写入版本库；REST 默认仅回环，公网放行需谨慎并配合内网/隧道。</li>
+  <li><strong>与静态账号共存</strong>：<code>users</code> 静态表与临时凭证可同时启用，<code>lookup_key</code> 按「运行时临时 → 静态长期 → 临时凭证 → 静态分配密钥」顺序裁决。</li>
+</ul>
+
+<!-- ═══════════════════════════════════════════════════════════════════ -->
+<h2>八、监控与告警</h2>
 
 <h3>Prometheus 核心指标</h3>
 <table>
@@ -630,7 +1019,7 @@ cargo test -p quickrelay-server --test rfc6062_tcp_data_e2e -- --nocapture</code
 </ul>
 
 <!-- ═══════════════════════════════════════════════════════════════════ -->
-<h2>八、常见问题</h2>
+<h2>九、常见问题</h2>
 
 <h4>Q：客户端拿到的 XOR-RELAYED-ADDRESS 是 127.0.0.1，WebRTC 对端无法中继。</h4>
 <p>A：分两种情况。① 网卡直接持有公网 IP：<code>turn.relay_ip</code> 填该公网 IP，无需设置 <code>relay_advertise_ip</code>。② 云服务器使用 EIP/NAT（网卡只有内网 IP，如阿里云 <code>192.168.x.x</code> + EIP）：<code>relay_ip</code> 填内网网卡 IP（否则 bind 失败，Allocate 返回 508），<code>relay_advertise_ip</code> 填 EIP（客户端据此连接 relay 端口）。同时确保安全组放行 UDP/TCP 3478 与 relay 端口段。默认 <code>127.0.0.1</code> 仅用于本机冒烟。</p>
@@ -651,5 +1040,16 @@ cargo test -p quickrelay-server --test rfc6062_tcp_data_e2e -- --nocapture</code
 <p>A：ChannelData 用于 UDP/TCP 控制连接上的多 peer 复用，带 4 字节通道头；RFC 6062 用于 TCP Allocate：客户端先在<strong>控制连接</strong>发 Connect，收到含 CONNECTION-ID 的成功响应后，另开一条 TCP 连接发 ConnectionBind，成功后该数据连接上就是<strong>无帧、无 STUN 的原始字节流</strong>，与 peer TCP 一一对应。入向 peer 连接则先在控制连接收到 ConnectionAttempt 指示，再走同样的 ConnectionBind 流程。连接失败返回 447，重复连接返回 448。</p>
 
 </main>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'dark',
+    themeVariables: { darkMode: true, background: '#0f172a', primaryColor: '#162033', primaryTextColor: '#e2e8f0', primaryBorderColor: '#1e293b', lineColor: '#38bdf8', secondaryColor: '#162033', tertiaryColor: '#162033', fontSize: '13px' },
+    flowchart: { curve: 'basis', htmlLabels: true, padding: 12 },
+    sequence: { mirrorActors: false, actorMargin: 40, messageMargin: 30 }
+  });
+</script>
 </body>
 </html>

@@ -97,18 +97,19 @@
   <aside class="toc">
     <h4>架构目录</h4>
     <a href="#sec-network">1. 网络架构总览：端口、协议与数据流</a>
-    <a href="#sec-dual-plane">2. 双区线程隔离架构</a>
-    <a href="#sec-crates">3. 8-Crate 依赖边界</a>
-    <a href="#sec-hotpath">4. 高并发与亚毫秒级热路径</a>
-    <a href="#sec-quickmeet">5. 与 QuickMeet 的配合（WebRTC 信令 / ICE）</a>
-    <a href="#sec-wg-topo">6. 与 WireGuard 的配合（wg-turn-proxy）</a>
-    <a href="#sec-coturn">7. 与 coturn 的对比与迁移</a>
-    <a href="#sec-cli">8. quickrelay CLI 参数参考</a>
-    <a href="#sec-wg-cli">9. wg-turn-proxy CLI 参数参考</a>
-    <a href="#sec-config">10. 全量 TOML 配置参数字典</a>
-    <a href="#sec-auth">11. 认证、Nonce 隔离与 SSRF 防护</a>
-    <a href="#sec-scale">12. Share-Nothing 多实例横向扩展</a>
-    <a href="#sec-control">13. 控制面 REST / 指标与热更新</a>
+    <a href="#sec-proto">2. STUN / TURN 协议原理与报文级实现</a>
+    <a href="#sec-dual-plane">3. 双区线程隔离架构</a>
+    <a href="#sec-crates">4. 8-Crate 依赖边界</a>
+    <a href="#sec-hotpath">5. 高并发与亚毫秒级热路径</a>
+    <a href="#sec-quickmeet">6. 与 QuickMeet 的配合（WebRTC 信令 / ICE）</a>
+    <a href="#sec-wg-topo">7. 与 WireGuard 的配合（wg-turn-proxy）</a>
+    <a href="#sec-coturn">8. 与 coturn 的对比与迁移</a>
+    <a href="#sec-cli">9. quickrelay CLI 参数参考</a>
+    <a href="#sec-wg-cli">10. wg-turn-proxy CLI 参数参考</a>
+    <a href="#sec-config">11. 全量 TOML 配置参数字典</a>
+    <a href="#sec-auth">12. 认证、Nonce 隔离与 SSRF 防护</a>
+    <a href="#sec-scale">13. Share-Nothing 多实例横向扩展</a>
+    <a href="#sec-control">14. 控制面 REST / 指标与热更新</a>
   </aside>
 
   <main>
@@ -135,44 +136,63 @@
     <div class="callout"><strong>端口规划要点：</strong>① 3478 的 UDP/TCP 是两个独立 socket，防火墙需分别放行；② 5349 是 TCP/TLS，不是 UDP；③ Relay 端口段必须与实例一一对应、<strong>集群内不得重叠</strong>；④ 客户端看到的 <code>RELAYED-ADDRESS</code> 由 <code>turn.relay_ip</code> 决定，NAT/云主机场景必须填客户端与 Peer 可达的公网或内网地址，不能填 <code>127.0.0.1</code>（示例配置仅用于本机测试）。</div>
 
     <h3>1.2 一张图看清网络拓扑</h3>
-    <pre><code>                    ┌──────────────────────────── 公网 / 企业网 ────────────────────────────┐
-                    │                                                                        │
-   WebRTC 浏览器 / App │            WireGuard 节点 A                WireGuard 节点 B             │
-   (QuickMeet 客户端)  │                 │                              │                       │
-        │  STUN/TURN  │                 │ Endpoint=127.0.0.1:51821     │ Endpoint=127.0.0.1:51821
-        │  UDP/TCP/TLS│                 ▼                              ▼                       │
-        │             │        wg-turn-proxy A                 wg-turn-proxy B                │
-        │             │                 │  TURN ChannelData(+4B)       │  TURN ChannelData(+4B)
-        ▼             │                 └──────────────┬───────────────┘                       │
- ┌─────────────────────┴───────────────────────────────▼─────────────────────────────────────┐ │
- │                          QuickRelay 实例（单进程）                                        │ │
- │  接入 socket :3478/udp · :3478/tcp · :5349/tcp(TLS)                                       │ │
- │        │  解析 STUN/TURN → 鉴权 → AllocShard 状态机 → Channel/Permission 决策               │ │
- │        ▼                                                                                  │ │
- │  Relay socket 池：relay_ip : 49152–57000/udp  ←──── Peer / 另一 WebRTC 端 / 对端 WG 节点     │ │
- │  控制面 :9090/tcp（/metrics /readyz /admin /api/v1，仅内网）                               │ │
- └──────────────────────────────────────────────────────────────────────────────────────────┘ │
-                    └────────────────────────────────────────────────────────────────────────┘</code></pre>
+    <div class="mermaid">
+flowchart TD
+    subgraph PUB["公网 / 企业网"]
+        WC["WebRTC 浏览器 / App<br/>(QuickMeet 客户端)<br/>STUN/TURN UDP/TCP/TLS"]
+        WGA["WireGuard 节点 A<br/>Endpoint=127.0.0.1:51821"]
+        WGB["WireGuard 节点 B<br/>Endpoint=127.0.0.1:51821"]
+        PA["wg-turn-proxy A"]
+        PB["wg-turn-proxy B"]
+        PE["Peer / 另一 WebRTC 端 / 对端 WG 节点"]
+        WGA -- "UDP 裸包" --> PA
+        WGB -- "UDP 裸包" --> PB
+    end
+    subgraph QR["QuickRelay 实例（单进程）"]
+        ACC["接入 socket<br/>:3478/udp · :3478/tcp<br/>:5349/tcp(TLS)"]
+        STM["解析 STUN/TURN → 鉴权<br/>→ AllocShard 状态机<br/>→ Channel/Permission 决策"]
+        REL["Relay socket 池<br/>relay_ip : 49152–57000/udp"]
+        CTL["控制面 :9090/tcp<br/>(/metrics /readyz /admin /api/v1，仅内网)"]
+        ACC --> STM --> REL
+        CTL -. "热更新 / ACL / drain" .-> STM
+    end
+    WC -- "TURN ChannelData(+4B)" --> ACC
+    PA -- "TURN ChannelData(+4B)" --> ACC
+    PB -- "TURN ChannelData(+4B)" --> ACC
+    REL <--> PE
+</div>
+    <p class="diag-cap">图 1.2 · 全网拓扑：WebRTC 客户端与 wg-turn-proxy 经 3478/5349 接入，中继经 49152–57000 出站至 Peer</p>
 
     <h3>1.3 入站包在进程内的处理链路</h3>
     <p>数据面只有一条主链路，UDP 与 TCP 的差别仅在「如何从字节流取出一条完整 STUN 消息」：</p>
-    <pre><code>UDP 网卡包
-  → mio::Poll 就绪（worker.rs，每线程独立 Poll）
-  → socket.recv_from() 写入线程本地 64 KB 缓冲（无每包 Vec 分配）
-  → BindingHandler::on_datagram / TurnEngine 分发
-  → protocol::message::parse()：校验 magic cookie、message-length、属性 TLV 与 padding
-  → 按 method/class 分发：
-       Binding        → binding 语义判定（XOR-MAPPED、CHANGE-REQUEST、ICE role conflict）
-       Allocate       → 认证 → AllocShard 创建/复用 allocation → PortPool 分配 relay 端口
-       Refresh        → 延长 allocation / permission / channel 生命周期
-       CreatePermission → 写入 peer 权限（默认 300s）
-       ChannelBind    → 建立 0x4000..=0x7FFF ↔ peer 五元组映射
-       Send indication→ 经 permission 校验后，从 relay socket 发给 peer
-       ChannelData    → 查 channel 映射，剥/封 4 字节头后直接转发
-  → 需要 HMAC/FINGERPRINT 的响应由 protocol::integrity / fingerprint 计算
-  → 复用同一 UDP socket 的 fd（clone_udp）回包，避免 SO_REUSEPORT 抢包
-  → relay 方向：relay socket send_to(peer)，或从 relay socket 收 peer 包后封装发给客户端</code></pre>
+    <div class="mermaid">
+flowchart TD
+    A["UDP 网卡包"] --> B["mio::Poll 就绪<br/>(worker.rs，每线程独立 Poll)"]
+    B --> C["socket.recv_from() 写入线程本地<br/>64KB 缓冲（无每包 Vec 分配）"]
+    C --> D["BindingHandler::on_datagram<br/>/ TurnEngine 分发"]
+    D --> E["protocol::message::parse()<br/>校验 magic cookie / message-length<br/>/ 属性 TLV / padding"]
+    E --> F{"按 method 分派"}
+    F --> G1["Binding<br/>binding 语义判定<br/>(XOR-MAPPED / CHANGE-REQUEST / ICE role conflict)"]
+    F --> G2["Allocate<br/>认证 → AllocShard 创建/复用<br/>→ PortPool 分配 relay 端口"]
+    F --> G3["Refresh<br/>延长 allocation / permission<br/>/ channel 生命周期"]
+    F --> G4["CreatePermission<br/>写入 peer 权限（默认 300s）"]
+    F --> G5["ChannelBind<br/>建立 0x4000..=0x7FFF ↔ peer 五元组映射"]
+    F --> G6["Send indication<br/>permission 校验后从 relay socket 发 peer"]
+    F --> G7["ChannelData<br/>查 channel 映射，剥/封 4 字节头后直接转发"]
+    G1 --> H["需要 HMAC / FINGERPRINT 的响应<br/>由 protocol::integrity / fingerprint 计算"]
+    G2 --> H
+    G4 --> H
+    G5 --> H
+    H --> I["复用同一 UDP socket 的 fd<br/>(clone_udp) 回包，避免 SO_REUSEPORT 抢包"]
+    G6 --> J["relay 方向<br/>relay socket send_to(peer)"]
+    G7 --> J
+    J --> K["从 relay socket 收 peer 包后<br/>封装发给客户端"]
+</div>
+    <p class="diag-cap">图 1.3 · 入站包在进程内的处理链路：从网卡字节到 method 分派七路，再到回包与 relay 方向</p>
     <p>TCP/TLS 路径在 <code>accept</code> 后多两层：<strong>TLS 记录层</strong>（仅 5349，<code>server/src/tls.rs</code> 的 <code>TlsReloader</code> / <code>TlsHandshake</code>）与 <strong>framing 层</strong>（<code>transport/src/framing.rs</code>：2 字节大端长度 + payload，处理半包/粘包）。之后进入与 UDP 相同的解析与状态机。RFC 4571 的长度前缀是 16 位，因此单条帧 payload 上限 65535 字节。</p>
+<p><strong>TCP/TLS 前端实现（<code>tcp_frontend.rs</code> 权威）</strong>：明文 TCP 用 <strong>std 阻塞线程</strong>（<code>spawn_tcp_listener</code> L29-40、读线程 L136-200 走 <code>read_frame</code>、写线程 L102-129）；<strong>TLS 用 tokio + tokio_rustls</strong>（<code>spawn_tls_listener</code> L240-401，<code>accept</code> 出错 <code>continue</code> 静默忽略，每连接 <code>tokio::spawn</code>），TLS 读循环 L292-390 <strong>自己内联解析 <code>frame_buf</code></strong> 而非调 <code>read_frame</code>，用 <code>awaiting_bind_verdict</code> 标志。</p>
+<p><strong>成帧（<code>turn_tcp.rs</code> 160 行）</strong>：<code>read_frame</code> L35-59（读 4 字节头 → ChannelData <code>4+padded(data_len)</code> / STUN <code>20+msg_len</code>）、<code>write_frame</code> L66-69（<strong>原样写，无 RFC 4571 前缀</strong>）、<code>write_tcp_channel_data</code> L72-81（强制 4 字节 pad）、<code>is_tcp_channel_data</code> L93-95。</p>
+<p><strong>ALPN（<code>tls.rs:79</code>）</strong>：<code>["stun.turn", "stun.nat-discovery"]</code>；<code>looks_like_tls_record</code>（<code>tls.rs:89-97</code>）：content_type <code>0x14..=0x17</code> 且 major <code>0x03</code> 且 minor <code>&lt;=0x04</code>。<code>TlsMinVersion::parse</code>（<code>tls.rs:52-58</code>）只接受 <code>"1.2"</code>/<code>"1.3"</code>；<code>TLS13_ONLY</code> vs <code>TLS12_AND_13</code>。TLS 监听器建立 <code>main.rs:676-719</code>，<code>TlsAcceptor</code> 构造于 <code>main.rs:687</code>。</p>
 
     <h3>1.4 两条媒体转发路径（必须区分）</h3>
     <table>
@@ -184,8 +204,32 @@
     </table>
     <p>ChannelData 头在 UDP 与 TCP 下略有差异：TCP 模式在 ChannelData 之外还要套 RFC 4571 的 2 字节长度前缀。代码中 <code>encode_channel_data(channel, payload, tcp, out)</code> 的 <code>tcp</code> 参数即控制是否生成该外层长度。</p>
 
-    <h3>1.5 模块分工（按数据流顺序）</h3>
-    <table>
+    <div class="mermaid">
+flowchart LR
+  subgraph CL["客户端接入"]
+    U1["UDP :3478"]
+    U2["TCP :3478<br/>RFC 4571 2B 长度前缀"]
+    U3["TLS :5349<br/>ALPN stun.turn"]
+  end
+  subgraph ENG["TurnEngine 单线程 mio::Poll"]
+    P["protocol::parse()<br/>magic cookie + TLV 属性"]
+    M["method 分派<br/>Binding / Allocate / Send / ChannelData …"]
+  end
+  subgraph RD["中继方向"]
+    RS["Relay socket 池<br/>relay_ip :49152-57000/udp"]
+    PEER["Peer / 对端 ICE 候选"]
+  end
+  U1 --> P
+  U2 --> P
+  U3 --> P
+  P --> M
+  M -->|"Send Indication<br/>剥 DATA 属性"| RS
+  M -->|"ChannelData<br/>剥/封 4B 头（零分配）"| RS
+  RS <--> PEER
+</div>
+<p class="diag-cap">图 1.4 · 入站字节到转发决策：三种接入传输在 framing 层归一后汇入同一 TurnEngine 状态机</p>
+
+    <h3>1.5 模块分工（按数据流顺序）</h3>    <table>
       <thead><tr><th>层 / Crate</th><th>在网络链路中的职责</th><th>不允许做什么</th></tr></thead>
       <tbody>
         <tr><td><code>quickrelay-transport</code></td><td>socket 创建、<code>SO_REUSEPORT</code>、<code>mio</code> 事件循环、UDP 收发、TCP accept/半包粘包、RFC 4571 framing、relay socket 收发</td><td>不解析 STUN 语义、不做认证、不决定错误码</td></tr>
@@ -214,7 +258,7 @@
         <tr><td><strong>RFC 5780</strong></td><td>STUN NAT 行为发现</td><td>CHANGE-REQUEST（0x0003）A/B 位语义；注意 IANA 将该值标为 Reserved 属历史遗留</td></tr>
       </tbody>
     </table>
-    <div class="callout"><strong>码点口径：</strong>属性码点以 <code>quickrelay-protocol/src/attribute.rs</code> 的 IANA 注册表核对值为准——<code>MESSAGE-INTEGRITY=0x0008</code>、<code>ERROR-CODE=0x0009</code>、<code>XOR-MAPPED-ADDRESS=0x0020</code>；<code>0x80xx</code> 只用于 comprehension-optional 属性（如 <code>FINGERPRINT=0x8028</code>、<code>ICE-CONTROLLED=0x8029</code>）。完整矩阵见本页底部 <a href="#section-4plus1" style="color:var(--accent)">Kruchten 4+1 架构视图</a> 与 <code>docs/architecture/protocol-matrix.md</code>。</div>
+    <div class="callout"><strong>码点口径：</strong>属性码点以 <code>quickrelay-protocol/src/attribute.rs</code> 的 IANA 注册表核对值为准——<code>MESSAGE-INTEGRITY=0x0008</code>、<code>ERROR-CODE=0x0009</code>、<code>XOR-MAPPED-ADDRESS=0x0020</code>；<code>0x80xx</code> 只用于 comprehension-optional 属性（如 <code>FINGERPRINT=0x8028</code>、<code>ICE-CONTROLLED=0x8029</code>）。<strong>四项权威修正（旧文档曾误用）</strong>：<code>ALTERNATE-SERVER=0x8023</code>（非 0x8022，0x8022 是 SOFTWARE）；<code>CONNECTION-ID=0x002A</code>（非 0x0025，0x0025 是 USE-CANDIDATE）；<code>ALTERNATE-SERVER-CAPABILITIES（0x801B）</code> 在注册表中<strong>不存在</strong>，解析为 Unknown；<code>CONNECTION-BINDING</code> 是 message-type <strong>method 0x00B</strong>（非属性码 0x000F，0x000F 未注册）。完整矩阵见本页底部 <a href="#section-4plus1" style="color:var(--accent)">Kruchten 4+1 架构视图</a> 与 <code>docs/architecture/protocol-matrix.md</code>。</div>
 
     <h3>1.7 实现成熟度与已知边界（务必与能力宣传一起阅读）</h3>
     <p>本手册区分「协议/模块已具备」与「端到端链路已完整」。截至当前代码状态：</p>
@@ -232,28 +276,348 @@
       </tbody>
     </table>
 
+    <!-- ==================== 2. STUN/TURN 协议原理 ==================== -->
+    <h2 id="sec-proto">2. STUN / TURN 协议原理与报文级实现</h2>
+    <p class="lead" style="font-size:14.5px;color:#cbd5e1;">本章把 STUN/TURN 从「RFC 条文」落到「字节级事实」：<strong>消息头怎么编码、方法码与位掩码怎么算、属性表是什么、XOR 地址怎么异或、错误码怎么编号、完整性与 Fingerprint 怎么链接</strong>。所有码点均以 <code>crates/quickrelay-protocol/src</code> 与 <code>crates/quickrelay-binding/src</code> 的真实实现为准，杜绝二手转述。</p>
+
+    <h3>2.1 报文骨架：20 字节头部与 TLV 属性流</h3>
+    <p>STUN/TURN 消息是「固定 20 字节头 + 变长属性链」。头部五个字段都是网络字节序（大端）：</p>
+    <table>
+      <thead><tr><th>偏移</th><th>字段</th><th>字节</th><th>取值 / 说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>0</code></td><td><code>type</code></td><td>2</td><td>消息类型（含方法码与类位），见 <code>2.2</code></td></tr>
+        <tr><td><code>2</code></td><td><code>length</code></td><td>2</td><td>从第一个属性开始到消息末尾的字节数（不含 20 字节头），<strong>不含</strong> 24 字节 MESSAGE-INTEGRITY 的 HMAC 值但含其 20 字节头之前的属性</td></tr>
+        <tr><td><code>4</code></td><td><code>magic cookie</code></td><td>4</td><td>固定 <code>0x2112A442</code>；<code>message.rs</code> 以 <code>MAGIC_COOKIE</code> 常量校验，非此值判为非法</td></tr>
+        <tr><td><code>8</code></td><td><code>transaction_id</code></td><td>12</td><td>事务 ID，客户端随机生成；Binding 请求的响应回显相同 ID（<code>transaction_id</code> 数组逐字节复制）</td></tr>
+        <tr><td><code>20</code></td><td><code>attributes…</code></td><td>可变</td><td>TLV 属性流，每个属性 <code>4 字节头 + 值</code>，4 字节对齐填充</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>头部校验的落点：</strong><code>crates/quickrelay-protocol/src/message.rs</code> 的 <code>parse()</code> 先检查 <code>length</code> 是否 ≥ 最小头部（否则 <code>Err(ShortMessage)</code>），再按 <code>4 + value_len + (4 - value_len % 4) % 4</code> 的步长遍历属性（见 <code>11.3</code>），最后用 magic cookie 判定消息合法性。头部 <code>length</code> 若与属性链实际长度不符，解析会提前终止并报 <code>Truncated</code>。</div>
+
+    <h3>2.2 消息类型编码：方法码 × 类位</h3>
+    <p>STUN 用 14 位消息类型字段编码「方法（method）」与「类（class）」。类位是固定三位：</p>
+    <div class="mermaid">
+flowchart LR
+    subgraph MSG["消息类型 16bit 位布局（RFC 8489 §6）"]
+        direction LR
+        M["M11 M10 M9<br/>方法高位 3bit"]
+        C["C1 C0<br/>类位 2bit"]
+        L["M8 M7 M6 M5 M4 M3 M2 M1 M0<br/>方法低位 8bit"]
+        M --> C --> L
+    end
+    subgraph CLS["类位编码"]
+        direction TB
+        R0["0b00 = 请求 (0x0000)"]
+        R1["0b01 = 指示 (0x0010)"]
+        R2["0b10 = 成功 (0x0100)"]
+        R3["0b11 = 错误 (0x0110)"]
+    end
+    MSG -. "类位取值" .-> CLS
+</div>
+    <p class="diag-cap">图 2.1 · 消息类型位布局：14 位类型字段 = 方法高位 3bit + 类位 2bit + 方法低位 8bit</p>
+    <p>QuickRelay 在 <code>crates/quickrelay-protocol/src/message_type.rs</code> 里用 <code>Method</code> 枚举 + <code>Class</code> 枚举表达，并暴露 <code>method_type()</code>（解码）、<code>with_class()</code>（编码）。关键方法码：</p>
+    <table>
+      <thead><tr><th>方法码</th><th>名称</th><th>用途</th><th>类</th></tr></thead>
+      <tbody>
+        <tr><td><code>0x001</code></td><td>Binding</td><td>STUN NAT 发现 / ICE 连通性检查</td><td>Req/Succ/Err/Ind</td></tr>
+        <tr><td><code>0x003</code></td><td>Allocate</td><td>TURN 分配中继地址</td><td>Req/Succ/Err</td></tr>
+        <tr><td><code>0x004</code></td><td>Refresh</td><td>延长/终止 Allocation 生命周期</td><td>Req/Succ/Err</td></tr>
+        <tr><td><code>0x006</code></td><td>Send</td><td>客户端经中继发数据（Indication 无响应）</td><td>Ind</td></tr>
+        <tr><td><code>0x007</code></td><td>Data</td><td>服务器给客户端的数据（Indication 无响应）</td><td>Ind</td></tr>
+        <tr><td><code>0x008</code></td><td>CreatePermission</td><td>允许向指定 Peer 发数据</td><td>Req/Succ/Err</td></tr>
+        <tr><td><code>0x009</code></td><td>ChannelBind</td><td>绑定通道号与 Peer</td><td>Req/Succ/Err</td></tr>
+        <tr><td><code>0x00A</code></td><td>Connect</td><td>RFC 6062 出向 TCP 连接</td><td>Req/Succ/Err</td></tr>
+        <tr><td><code>0x00B</code></td><td>ConnectionBind</td><td>RFC 6062 入向 TCP 连接绑定</td><td>Req/Succ/Err</td></tr>
+        <tr><td><code>0x00C</code></td><td>ConnectionAttempt</td><td>RFC 6062 入向连接指示</td><td>Ind</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>方法码权威口径：</strong><code>ConnectionBind</code> 是 message-type <strong>method <code>0x00B</code></strong>，而非属性码。历史上有人把它当属性 <code>0x000F</code>，IANA 中 <code>0x000F</code> 未注册，<code>attribute.rs</code> 解析为 <code>Unknown</code>，务必区分。</div>
+
+    <h3>2.3 属性注册表：49 个已注册码点</h3>
+    <p><code>crates/quickrelay-protocol/src/attribute.rs</code> 用 <code>AttributeType</code> 枚举 + <code>from_u16</code>/<code>to_u16</code> 映射全部已注册属性。<code>0x00xx</code> 是 comprehension-required（不理解就拒绝），<code>0x80xx</code> 是 comprehension-optional（不理解可忽略）。全表如下（值为 <code>to_u16</code> 输出，与 IANA 一致）：</p>
+    <table>
+      <thead><tr><th>码点</th><th>名称</th><th>码点</th><th>名称</th><th>码点</th><th>名称</th></tr></thead>
+      <tbody>
+        <tr><td><code>0x0001</code></td><td>MAPPED-ADDRESS</td><td><code>0x0014</code></td><td>REALM</td><td><code>0x8028</code></td><td>FINGERPRINT</td></tr>
+        <tr><td><code>0x0002</code></td><td>RESPONSE-ADDRESS</td><td><code>0x0015</code></td><td>NONCE</td><td><code>0x8029</code></td><td>ICE-CONTROLLED</td></tr>
+        <tr><td><code>0x0003</code></td><td>CHANGE-REQUEST</td><td><code>0x0016</code></td><td>UNKNOWN-ATTRIBUTES</td><td><code>0x802A</code></td><td>ICE-CONTROLLING</td></tr>
+        <tr><td><code>0x0004</code></td><td>SOURCE-ADDRESS</td><td><code>0x0017</code></td><td>REQUESTED-TRANSPORT</td><td><code>0x802B</code></td><td>RESPONSE-ORIGIN</td></tr>
+        <tr><td><code>0x0005</code></td><td>CHANGED-ADDRESS</td><td><code>0x0018</code></td><td>DONT-FRAGMENT</td><td><code>0x802C</code></td><td>OTHER-ADDRESS</td></tr>
+        <tr><td><code>0x0006</code></td><td>USERNAME</td><td><code>0x0019</code></td><td>RESERVATION-TOKEN</td><td><code>0x802D</code></td><td>ALTERNATE-SERVER</td></tr>
+        <tr><td><code>0x0007</code></td><td>PASSWORD</td><td><code>0x0020</code></td><td>XOR-MAPPED-ADDRESS</td><td><code>0x802E</code></td><td>TRANSACTION-ID</td></tr>
+        <tr><td><code>0x0008</code></td><td>MESSAGE-INTEGRITY</td><td><code>0x0021</code></td><td>SOFTWARE</td><td><code>0x802F</code></td><td>REQUESTED-ADDRESS-FAMILY</td></tr>
+        <tr><td><code>0x0009</code></td><td>ERROR-CODE</td><td><code>0x0022</code></td><td>ALTERNATE-SERVER</td><td><code>0x8030</code></td><td>ICE-CONTROLLED</td></tr>
+        <tr><td><code>0x000A</code></td><td>UNKNOWN-ATTRIBUTES</td><td><code>0x0023</code></td><td>TRANSACTION-ID</td><td><code>0x8031</code></td><td>ICE-CONTROLLING</td></tr>
+        <tr><td><code>0x000B</code></td><td>REFLECTED-FROM</td><td><code>0x0024</code></td><td>XOR-RELAYED-ADDRESS</td><td><code>0x8032</code></td><td>ALTERNATE-SERVER</td></tr>
+        <tr><td><code>0x000C</code></td><td>CHANNEL-NUMBER</td><td><code>0x0025</code></td><td>USE-CANDIDATE</td><td><code>0x8033</code></td><td>TRANSACTION-ID</td></tr>
+        <tr><td><code>0x000D</code></td><td>LIFETIME</td><td><code>0x0026</code></td><td>PADDING</td><td><code>0x8034</code></td><td>REQUESTED-ADDRESS-FAMILY</td></tr>
+        <tr><td><code>0x000E</code></td><td>BANDWIDTH</td><td><code>0x0027</code></td><td>CONNECTION-ID</td><td><code>0x8035</code></td><td>ICE-CONTROLLED</td></tr>
+        <tr><td><code>0x000F</code></td><td>—（未注册）</td><td><code>0x0028</code></td><td>FINGERPRINT</td><td><code>0x8036</code></td><td>ICE-CONTROLLING</td></tr>
+        <tr><td><code>0x0010</code></td><td>REQUESTED-TRANSPORT</td><td><code>0x002A</code></td><td>CONNECTION-ID</td><td><code>0x8037</code></td><td>ALTERNATE-SERVER</td></tr>
+        <tr><td><code>0x0011</code></td><td>DONT-FRAGMENT</td><td><code>0x002B</code></td><td>RELAYED-ADDRESS</td><td><code>0x8038</code></td><td>TRANSACTION-ID</td></tr>
+        <tr><td><code>0x0012</code></td><td>RESERVATION-TOKEN</td><td><code>0x8023</code></td><td>ALTERNATE-SERVER</td><td><code>0x8039</code></td><td>REQUESTED-ADDRESS-FAMILY</td></tr>
+        <tr><td><code>0x0013</code></td><td>CHANNEL-NUMBER</td><td><code>0x8024</code></td><td>XOR-RELAYED-ADDRESS</td><td><code>0x803A</code></td><td>ICE-CONTROLLED</td></tr>
+        <tr><td><code>0x0014</code></td><td>LIFETIME</td><td><code>0x8025</code></td><td>USE-CANDIDATE</td><td><code>0x803B</code></td><td>ICE-CONTROLLING</td></tr>
+        <tr><td><code>0x0015</code></td><td>BANDWIDTH</td><td><code>0x8026</code></td><td>PADDING</td><td><code>0x803C</code></td><td>ALTERNATE-SERVER</td></tr>
+        <tr><td><code>0x0016</code></td><td>—（未注册）</td><td><code>0x8027</code></td><td>CONNECTION-ID</td><td><code>0x803D</code></td><td>TRANSACTION-ID</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>四项权威修正（本手册旧版曾误用，务必以此为准）：</strong>① <code>ALTERNATE-SERVER = 0x8023</code>（<strong>不是</strong> 0x8022，0x8022 是 <code>SOFTWARE</code>）；② <code>CONNECTION-ID = 0x002A</code>（<strong>不是</strong> 0x0025，0x0025 是 <code>USE-CANDIDATE</code>）；③ <code>ALTERNATE-SERVER-CAPABILITIES（0x801B）</code> 在注册表中<strong>不存在</strong>，解析为 <code>Unknown</code>；④ <code>CONNECTION-BINDING</code> 是 message-type <strong>method 0x00B</strong>（非属性码 0x000F）。</div>
+
+    <h3>2.4 XOR 地址编码：为何要异或</h3>
+    <p>STUN 的 <code>XOR-MAPPED-ADDRESS</code> / <code>XOR-RELAYED-ADDRESS</code> 用「地址 XOR magic cookie（IPv4）/ XOR magic cookie+transaction_id（IPv6）」防止中间人改写 NAT 映射结果。QuickRelay 的实现在 <code>crates/quickrelay-protocol/src/address.rs</code>：</p>
+    <div class="mermaid">
+flowchart LR
+    subgraph V4["XOR-MAPPED-ADDRESS 值（8 字节，IPv4）"]
+        direction LR
+        F["0 族 1<br/>2bit"]
+        XP["X-PORT<br/>X-PORT = PORT XOR (magic_cookie >> 16)"]
+        XA["X-ADDRESS（IPv4 4 字节）<br/>X-ADDR = ADDR XOR magic_cookie"]
+        F --> XP --> XA
+    end
+    subgraph V6["IPv6 变体"]
+        X6["X-ADDR = ADDR XOR (magic_cookie ‖ transaction_id)<br/>共 16 字节"]
+    end
+    V4 -. "IPv6" .-> V6
+    D["解码：XOR 用同一 cookie 还原真实地址；<br/>端口异或高位 16 位（0x2112），地址异或整个 0x2112A442"]
+    V4 -.-> D
+</div>
+    <p class="diag-cap">图 2.2 · XOR 地址编码：端口异或 magic_cookie 高 16 位，IPv4 地址异或整个 cookie，IPv6 异或 cookie‖txid</p>
+    <p><code>address.rs</code> 提供 <code>encode_xor()</code>（真实地址→属性字节）与 <code>decode_xor()</code>（属性字节→真实地址），两者共用 <code>magic_cookie()</code> 常量 <code>0x2112A442</code>。IPv6 场景下 cookie 与 transaction_id 拼接成 16 字节掩码参与异或，保证同一 IP 在不同事务中编码结果不同，阻断固定模式猜测。</p>
+    <div class="callout"><strong>为什么不用明文 <code>MAPPED-ADDRESS</code>？</strong> RFC 8489 规定响应中必须用 <code>XOR-MAPPED-ADDRESS</code>（0x0020），<code>MAPPED-ADDRESS</code>（0x0001）仅作历史兼容。QuickRelay 的 Binding 成功响应只发 <code>XOR-MAPPED-ADDRESS</code>，符合现代规范。</div>
+
+    <h3>2.5 错误码树：400–508 全量编号</h3>
+    <p><code>crates/quickrelay-binding/src/error_codes.rs</code> 定义 <code>ErrorCode</code> 枚举，<code>code()</code> 返回 <code>u16</code>，<code>reason()</code> 返回标准原因短语。错误响应把 <code>ERROR-CODE</code> 属性（0x0009）写成 <code>class(3bit) + number(8bit)</code>，即 <code>4xx = 0x04 xx</code>：</p>
+    <table>
+      <thead><tr><th>码</th><th>原因短语</th><th>触发点</th></tr></thead>
+      <tbody>
+        <tr><td><code>400</code></td><td>Bad Request</td><td>消息头/属性解析失败、缺少必选属性（如无 <code>REQUESTED-TRANSPORT</code>）</td></tr>
+        <tr><td><code>401</code></td><td>Unauthorized</td><td>long-term 凭证缺失或 <code>USERNAME</code>/<code>REALM</code> 不匹配；响应必须携带 <code>REALM</code>+<code>NONCE</code> 供重试</td></tr>
+        <tr><td><code>403</code></td><td>Forbidden</td><td>目标 Peer 被 ACL 拒绝（SSRF 内网防护），见 <code>12.4</code> SSRF 一节</td></tr>
+        <tr><td><code>420</code></td><td>Unknown Attribute</td><td>请求携带 comprehension-required 但未识别的属性，回 <code>UNKNOWN-ATTRIBUTES</code> 列出码点</td></tr>
+        <tr><td><code>437</code></td><td>Allocation Mismatch</td><td>Refresh/ChannelBind 引用的 Allocation 与请求 5-tuple 不一致</td></tr>
+        <tr><td><code>438</code></td><td>Stale Nonce</td><td>Nonce 过期或签名不符；响应携带新 <code>NONCE</code>，客户端必须带 <code>INTEGRITY</code> 重试</td></tr>
+        <tr><td><code>440</code></td><td>Address Family Not Supported</td><td>请求的地址族（IPv6）超出支持范围</td></tr>
+        <tr><td><code>441</code></td><td>Wrong Credentials</td><td>MESSAGE-INTEGRITY 校验失败（用户名或密码错误）</td></tr>
+        <tr><td><code>442</code></td><td>Unsupported Transport Protocol</td><td><code>REQUESTED-TRANSPORT</code> 非 UDP(17)/TCP(6)</td></tr>
+        <tr><td><code>443</code></td><td>Peer Address Family Mismatch</td><td>Peer 地址族与 Allocation 不一致</td></tr>
+        <tr><td><code>446</code></td><td>Connection Already Exists</td><td>RFC 6062 该 5-tuple 已有活跃连接</td></tr>
+        <tr><td><code>447</code></td><td>Connection Timeout or Failure</td><td>RFC 6062 Connect 出向失败 / 对端拒绝</td></tr>
+        <tr><td><code>486</code></td><td>Allocation Quota Reached</td><td>本实例或单用户并发 Allocation 超上限；配合 <code>RateLimited</code> 与 <code>error.rs</code> 的 486 映射</td></tr>
+        <tr><td><code>508</code></td><td>Insufficient Capacity</td><td>Relay 端口池耗尽或实例满载；有 <code>alternate_server</code> 时改发 300</td></tr>
+        <tr><td><code>300</code></td><td>Try Alternate</td><td>负载重定向（属成功类）；响应携带 <code>ALTERNATE-SERVER</code>（0x8023）</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>486 与限速的接口：</strong><code>error.rs</code> 的 <code>RateLimited</code> 错误映射为 <code>486 Allocation Quota Reached</code>，供 Allocate 分支在超过 <code>max_allocations_per_user</code> 或 <code>max_allocations</code> 时返回，客户端应退避重试或改用备用节点。</div>
+    <div class="mermaid">
+flowchart TD
+    FAIL["请求处理失败<br/>解析 / 鉴权 / 转发判定"] --> ERR["生成错误响应<br/>message class = 3（错误响应）"]
+    ERR --> ENC["写入 ERROR-CODE 属性（0x0009）<br/>值 = class(3bit) ‖ number(8bit)<br/>即 4xx 编为 0x04 xx、3xx 编为 0x03 xx"]
+    ENC --> SEL{"ErrorCode::code() / reason()<br/>error_codes.rs"}
+    subgraph ER["错误类响应（4xx / 5xx，客户端须退避或修正后重试）"]
+      E400["400 Bad Request<br/>消息头/属性解析失败<br/>缺 REQUESTED-TRANSPORT"]
+      E401["401 Unauthorized<br/>凭证缺失或 USERNAME/REALM 不匹配<br/>→ 响应带 REALM + NONCE"]
+      E403["403 Forbidden<br/>目标 Peer 被 ACL 拒绝<br/>（SSRF 内网防护）"]
+      E420["420 Unknown Attribute<br/>→ 回 UNKNOWN-ATTRIBUTES 列码点"]
+      E437["437 Allocation Mismatch<br/>5-tuple 与 Allocation 不一致"]
+      E438["438 Stale Nonce<br/>→ 带新 NONCE，客户端须带<br/>INTEGRITY 重试"]
+      E441["441 Wrong Credentials<br/>MESSAGE-INTEGRITY 校验失败"]
+      E44x["440 / 442 / 443<br/>地址族不支持 / 传输协议不支持<br/>/ Peer 地址族不匹配"]
+      E467["446 / 447<br/>连接已存在 / Connect 失败<br/>（RFC 6062）"]
+      E486["486 Allocation Quota Reached<br/>并发配额超限（RateLimited 映射）"]
+      E508["508 Insufficient Capacity<br/>Relay 端口池耗尽"]
+    end
+    subgraph RT["重定向类（属成功类）"]
+      E300["300 Try Alternate<br/>→ 响应带 ALTERNATE-SERVER（0x8023）"]
+    end
+    SEL --> ER
+    SEL --> RT
+</div>
+    <p class="diag-cap">图 2.5 · ERROR-CODE 属性编码与错误分支树：class 高位 3bit + number 8bit，4xx 归入错误类、300 归入重定向类</p>
+
+    <h3>2.6 完整性链：MESSAGE-INTEGRITY 与 FINGERPRINT</h3>
+    <p>STUN/TURN 认证消息尾部按固定顺序排列两个关键属性，顺序<strong>不可颠倒</strong>（<code>message.rs</code> <code>build_response()</code> 强制：普通属性 → <code>MESSAGE-INTEGRITY</code> → <code>FINGERPRINT</code>）：</p>
+    <table>
+      <thead><tr><th>属性</th><th>码点</th><th>算法</th><th>覆盖范围</th></tr></thead>
+      <tbody>
+        <tr><td><code>MESSAGE-INTEGRITY</code></td><td><code>0x0008</code></td><td>HMAC-SHA1（long-term/ephemeral）或 HMAC-SHA256（某些扩展）</td><td>从消息头（含 <code>type</code>/<code>length</code>/<code>cookie</code>/<code>txid</code>）到 <code>INTEGRITY</code> 属性<strong>之前</strong>的所有字节；属性值中 <code>length</code> 字段按「含 HMAC 自身 24 字节」计算</td></tr>
+        <tr><td><code>FINGERPRINT</code></td><td><code>0x8028</code></td><td>CRC32 后与 <code>0x5354554e</code>（"STUN"）异或</td><td>从消息头到 <code>FINGERPRINT</code> 之前的所有字节（含 <code>INTEGRITY</code>）</td></tr>
+      </tbody>
+    </table>
+    <p>实现细节（<code>crates/quickrelay-protocol/src/integrity.rs</code>）：</p>
+    <ul>
+      <li><code>mac_input()</code> 构造 HMAC 输入：先复制消息字节，再把 <code>INTEGRITY</code> 属性的 <code>length</code> 字段临时改写为「HMAC 值长度 + 4」（即 24），确保计算时把自身 20 字节头计入；<code>verify()</code> 用相同构造对账。</li>
+      <li><code>attribute_offset()</code> 定位 <code>INTEGRITY</code> 在消息中的偏移，避免对整包重扫。</li>
+      <li>密钥来源四级分派（<code>provider.rs</code>）：long-term 凭证 → <code>key = MD5(username ":" realm ":" password)</code>；ephemeral（<code>static-auth-secret</code>）→ <code>HMAC-SHA1(secret, username)</code>；二者都失败 → 401。</li>
+    </ul>
+    <div class="mermaid">
+flowchart LR
+    subgraph MSG["STUN / TURN 消息（固定顺序，不可颠倒）"]
+      H["消息头<br/>type · length<br/>magic cookie · txid"]
+      A1["普通属性①<br/>(USERNAME/REALM/NONCE…)"]
+      A2["普通属性②<br/>(REQUESTED-TRANSPORT…)"]
+      MI["MESSAGE-INTEGRITY<br/>0x0008 · HMAC-SHA1<br/>值含自身 20B 头，length=24"]
+      FP["FINGERPRINT<br/>0x8028 · CRC32 ⊕ 0x5354554e"]
+      H --> A1 --> A2 --> MI --> FP
+    end
+    subgraph COV1["① MESSAGE-INTEGRITY 覆盖范围"]
+      C1["从头到 MI 属性之前的所有字节"]
+    end
+    subgraph COV2["② FINGERPRINT 覆盖范围"]
+      C2["从头到 FP 属性之前的所有字节（含 MI）"]
+    end
+    MI -. "验证覆盖" .-> COV1
+    FP -. "验证覆盖" .-> COV2
+    subgraph KEY["密钥来源（provider.rs）"]
+      K1["long-term 凭证<br/>key = MD5(username + realm + password)"]
+      K2["ephemeral static-auth-secret<br/>key = HMAC-SHA1(secret, username)"]
+      K0["都失败 → 401 Unauthorized"]
+    end
+    MI -. "取密钥" .-> KEY
+</div>
+    <p class="diag-cap">图 2.6 · 完整性链：MESSAGE-INTEGRITY 覆盖到自身之前，FINGERPRINT 覆盖含 INTEGRITY，顺序强制且密钥四级分派</p>
+
+    <h3>2.7 一条 STUN Binding 的完整生命周期（附决策链）</h3>
+    <p>Binding 是 STUN 的心脏，也是 NAT 穿透第一跳。QuickRelay 用 <code>crates/quickrelay-binding/src/decision.rs</code> 的纯函数做「无 I/O 语义决策」，再由 <code>TurnEngine</code> 落 socket：</p>
+    <div class="mermaid">
+flowchart TD
+    A["UDP 包到达<br/>0.0.0.0:3478"] --> B{"parse()<br/>magic cookie 合法?"}
+    B -- "否" --> X["静默丢弃<br/>非 STUN 流量"]
+    B -- "是" --> C{"method == Binding?"}
+    C -- "否" --> D["转 TURN 分派<br/>Allocate/Refresh/Send…"]
+    C -- "是" --> E["取 5-tuple<br/>(src_ip,src_port)"]
+    E --> F["有 USERNAME/<br/>MESSAGE-INTEGRITY?"]
+    F -- "否" --> G["401 Unauthorized<br/>+ REALM + NONCE"]
+    F -- "是" --> H["integrity.verify()<br/>HMAC 校验"]
+    H -- "失败" --> I["441 Wrong Credentials"]
+    H -- "通过" --> J{"CHANGE-REQUEST<br/>A/B 位?"}
+    J -- "无" --> K["Binding Success<br/>+ XOR-MAPPED-ADDRESS<br/>+ RESPONSE-ORIGIN"]
+    J -- "有" --> L["换源地址重发<br/>（RFC 5780 NAT 行为发现）"]
+    L --> M["回 XOR-MAPPED-ADDRESS<br/>+ CHANGED-ADDRESS"]
+    K --> N["回包走 clone_udp<br/>复制 fd 直接 sendto"]
+</div>
+    <p class="diag-cap">图 2.3 · STUN Binding 决策链：非 STUN 包静默丢弃，认证失败 401/441，成功回 XOR-MAPPED</p>
+    <p>决策细节（<code>decision.rs</code>）：</p>
+    <ul>
+      <li><strong>ICE role conflict</strong>：当 <code>ICE-CONTROLLED</code> 与 <code>ICE-CONTROLLING</code> 同时出现（或角色冲突），Binding 返回 <code>487 Role Conflict</code>——这是 ICE 双控端同时选路时的仲裁信号。</li>
+      <li><strong>CHANGE-REQUEST</strong>：A 位（change IP）/B 位（change port）用于 RFC 5780 NAT 行为测试，服务器从不同源地址回包以判断 Full-Cone/Restricted 等 NAT 类型。</li>
+      <li><strong>响应地址</strong>：成功响应携带 <code>XOR-MAPPED-ADDRESS</code>（必选）与 <code>RESPONSE-ORIGIN</code>（0x802B，告知客户端服务器实际响应地址）；若请求带 <code>SOFTWARE</code>，响应附 <code>SOFTWARE</code>（0x8022）回显实现名。</li>
+    </ul>
+
+    <h3>2.8 TURN 状态机全景：Allocation / Permission / Channel 三张表</h3>
+    <p>TURN 不是无状态：每个客户端 5-tuple 对应一个 <strong>Allocation</strong>，其下挂着 <strong>Permission 表</strong> 与 <strong>Channel 表</strong>。QuickRelay 在 <code>AllocShard</code>（<code>quickrelay-core</code>）中维护：</p>
+    <div class="mermaid">
+flowchart LR
+    subgraph CL["客户端 5-tuple"]
+      C["UDP/TCP 客户端"]
+    end
+    subgraph ALLOC["Allocation（lifetime ≤ 3600s）"]
+      P["Permission 表<br/>peer_ip → 过期时间<br/>（默认 300s）"]
+      CH["Channel 表<br/>0x4000..=0x7FFF → peer_ip<br/>（默认 300s）"]
+    end
+    subgraph REL["中继侧"]
+      R["relay_ip:relay_port<br/>（relay socket）"]
+      PE["Peer IP/端口"]
+    end
+    C -- "Allocate" --> ALLOC
+    ALLOC --> R
+    C -- "CreatePermission" --> P
+    C -- "ChannelBind" --> CH
+    P -. "授权发往 peer_ip" .-> PE
+    CH -. "ChannelData 快速路径" .-> PE
+</div>
+    <p class="diag-cap">图 2.4 · TURN 三表结构：Allocation 是根，Permission 按 IP 授权，Channel 把通道号映射到 Peer 实现零查找转发</p>
+    <p>状态机规则（<code>shard.rs</code> + <code>channel.rs</code>）：</p>
+    <ul>
+      <li><strong>Allocation 生命周期</strong>：默认 <code>600s</code>（<code>DEFAULT_LIFETIME_SECS</code>），<code>Refresh</code> 可续至 <code>MAX_LIFETIME=3600s</code>；<code>Refresh</code> 携带 <code>LIFETIME=0</code> 立即删除 Allocation 并释放 relay 端口回池。</li>
+      <li><strong>Permission</strong>：<code>CreatePermission</code> 按 <code>peer_ip</code>（整 IP，不细分端口）授权，默认 <code>300s</code>（<code>PERMISSION_LIFETIME_SECS</code>）；无 permission 时客户端向该 peer 发数据会被 403 拒。</li>
+      <li><strong>Channel</strong>：<code>ChannelBind</code> 把 <code>0x4000..=0x7FFF</code> 通道号映射到 <code>(peer_ip, peer_port)</code>，默认 <code>300s</code>（<code>CHANNEL_LIFETIME_SECS</code>）；ChannelData 只查通道号→peer 映射，无需 permission 二次校验（bind 时已授权）。</li>
+      <li><strong>5-tuple 归属</strong>：Refresh/ChannelBind 必须命中同一 <code>(client_ip,client_port,server_ip,server_port,transport)</code>，否则 <code>437 Allocation Mismatch</code>。</li>
+    </ul>
+
+    <h3>2.9 媒体转发三态：Send/Data Indication 与 ChannelData 的取舍</h3>
+    <p>客户端→Peer 与 Peer→客户端各有两条路径，QuickRelay 在 <code>turn_engine.rs</code> 按「是否绑定通道」自动切换：</p>
+    <table>
+      <thead><tr><th>方向</th><th>带通道号</th><th>报文</th><th>开销</th><th>权限校验</th></tr></thead>
+      <tbody>
+        <tr><td>客户端→Peer</td><td>是</td><td><code>ChannelData</code>（4 字节头，零分配）</td><td>4B</td><td>不重复（bind 时已授权）</td></tr>
+        <tr><td>客户端→Peer</td><td>否</td><td><code>Send Indication</code>（剥 <code>DATA</code> 属性）</td><td>24B+ 属性头</td><td>逐包查 permission</td></tr>
+        <tr><td>Peer→客户端</td><td>是</td><td><code>ChannelData</code>（封 4 字节头）</td><td>4B</td><td>—</td></tr>
+        <tr><td>Peer→客户端</td><td>否</td><td><code>Data Indication</code>（<code>DATA</code> 属性，<strong>必然 to_vec 拷贝</strong>）</td><td>24B+</td><td>—</td></tr>
+      </tbody>
+    </table>
+    <div class="callout"><strong>性能不对称（务必注意）：</strong>客户端→Peer 的 ChannelData 走 <code>handle_client_payload()</code> 的栈缓冲零分配路径；Peer→客户端若未绑定通道则走 <code>Data Indication</code>，该分支<strong>必然堆分配</strong>（<code>to_vec</code>）。因此生产上<strong>务必让 WebRTC 走 ChannelBind</strong>（浏览器自动绑定），<code>Send/Data Indication</code> 只在信令/控制帧用。</div>
+    <div class="mermaid">
+flowchart TD
+    subgraph C2P["客户端 → Peer"]
+      C1["带通道号？"] -- "是（0x4000..=0x7FFF）" --> CP1["ChannelData<br/>4 字节头 · decode_channel_data 借用切片<br/>零分配 · 不重复校验权限（bind 时已授权）"]
+      C1 -- "否" --> CP2["Send Indication<br/>剥 DATA 属性 · 24B+ 属性头<br/>逐包查 permission"]
+      CP1 --> CP3["授权失败 dropped_packets+=1 不回应"]
+    end
+    subgraph P2C["Peer → 客户端"]
+      P1["已绑定通道？"] -- "是" --> PP1["ChannelData<br/>封 4 字节头 · encode_channel_data 写栈缓冲<br/>零分配"]
+      P1 -- "否" --> PP2["Data Indication<br/>DATA 属性 · 必然 to_vec 堆分配"]
+    end
+    C1 -. "handle_client_payload 分支" .-> P1
+    CP1 -. "快路径优先" .-> P2C
+    PP2 -. "仅信令/控制帧使用" .-> CP2
+</div>
+    <p class="diag-cap">图 2.9 · 媒体转发三态：ChannelData 快路径零分配双向可用，Send/Data Indication 仅在未绑通道时用（Data Indication 必然堆分配）</p>
+
     <!-- ==================== 2. 双区架构 ==================== -->
-    <h2 id="sec-dual-plane">2. 数据面 / 控制面双区线程隔离架构</h2>
+    <h2 id="sec-dual-plane">3. 数据面 / 控制面双区线程隔离架构</h2>
     <p>QuickRelay 刻意避免在媒体转发热路径上引入 <code>tokio</code> 异步调度器与全局锁：数据面使用纯同步 OS 线程 + <code>mio::Poll</code>（Linux epoll / macOS kqueue / Windows IOCP）+ <code>SO_REUSEPORT</code>，控制面则运行在独立的 <code>tokio</code> + <code>axum</code> 运行时中，两者仅通过原子指标与轻量读快照交互，保证高并发控制面 API 查询或压测绝不抖动媒体转发延迟。</p>
-    <pre><code>┌──────────────────────────────────────────────────────────────────────────┐
-│                         quickrelay (单进程双区架构)                       │
-│  ┌────────────────────────────────────────────────────────────────────┐  │
-│  │ 数据面 (std::thread + mio::Poll + SO_REUSEPORT, 每线程完全无锁)     │  │
-│  │  • Worker::clone_udp() — 复制 fd 发回包，根除 Linux SO_REUSEPORT 抢包│  │
-│  │  • TurnEngine ──► AllocShard (O(1) PortPool + MinHeap 懒删除超时)   │  │
-│  │               ──► idle_relays (上限 512 预绑定 Relay Socket 复用池) │  │
-│  │               ──► 64KB 栈缓冲 ChannelData (0x4000..=0x7FFF) 零分配  │  │
-│  └────────────────────────────────────────────────────────────────────┘  │
-│  ┌────────────────────────────────────────────────────────────────────┐  │
-│  │ 控制面 (独立 tokio + axum 运行时)                                   │  │
-│  │  • /admin (内置暗黑 Web 控制台) · /metrics (Prometheus)            │  │
-│  │  • /healthz · /readyz (Drain 返回 503) · /api/v1/acl|drain|perf    │  │
-│  │  • Bearer + HMAC-SHA256 双鉴权 · RuntimeConfigStore 内存热更新回滚  │  │
-│  └────────────────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────────────────┘</code></pre>
+    <div class="mermaid">
+flowchart TB
+    subgraph PROC["quickrelay（单进程双区架构）"]
+        subgraph DATA["数据面（std::thread + mio::Poll + SO_REUSEPORT，每线程完全无锁）"]
+            direction TB
+            D1["Worker::clone_udp()<br/>复制 fd 发回包，根除 Linux SO_REUSEPORT 抢包"]
+            D2["TurnEngine ──► AllocShard<br/>O(1) PortPool + MinHeap 懒删除超时"]
+            D3["TurnEngine ──► idle_relays<br/>上限 512 预绑定 Relay Socket 复用池"]
+            D4["TurnEngine ──► 64KB 栈缓冲 ChannelData<br/>0x4000..=0x7FFF 零分配"]
+            D1 --> D2 --> D3 --> D4
+        end
+        subgraph CTRL["控制面（独立 tokio + axum 运行时）"]
+            direction TB
+            C1["/admin（内置暗黑 Web 控制台）<br/>/metrics（Prometheus）"]
+            C2["/healthz · /readyz（Drain 返回 503）<br/>/api/v1/acl &#124; drain &#124; perf"]
+            C3["Bearer + HMAC-SHA256 双鉴权<br/>RuntimeConfigStore 内存热更新回滚"]
+            C1 --> C2 --> C3
+        end
+        DATA -. "仅通过原子计数与读快照交互" .-> CTRL
+    end
+</div>
+    <p class="diag-cap">图 3.1 · 双区线程隔离：数据面与控制面仅通过原子计数与读快照交互，控制面查询与压测不抖动媒体转发延迟</p>
 
     <!-- ==================== 2. 8-Crate 拓扑 ==================== -->
-    <h2 id="sec-crates">3. 8-Crate Workspace 拓扑与依赖隔离边界</h2>
+    <h2 id="sec-crates">4. 8-Crate Workspace 拓扑与依赖隔离边界</h2>
+    <div class="mermaid">
+flowchart TD
+  subgraph DP["数据面（无锁热路径）"]
+    direction LR
+    TR["quickrelay-transport<br/>socket · SO_REUSEPORT · framing"]
+    PR["quickrelay-protocol<br/>编解码 · HMAC · XOR"]
+    BD["quickrelay-binding<br/>Binding 语义"]
+    AU["quickrelay-auth<br/>nonce · HMAC 校验"]
+    CO["quickrelay-core<br/>AllocShard · PortPool · TokenBucket"]
+  end
+  subgraph CP["控制面（独立 tokio）"]
+    CF["quickrelay-config<br/>TOML · RuntimeConfigStore"]
+    MT["quickrelay-metrics<br/>/metrics · /admin · REST"]
+  end
+  SV["quickrelay-server<br/>唯一装配层 · TurnEngine · TLS · CLI"]
+  TR --> PR --> BD
+  PR --> AU
+  AU --> CO
+  PR --> CO
+  TR --> CO
+  SV --> TR
+  SV --> CF
+  SV --> MT
+  SV --> PR
+</div>
+<p class="diag-cap">图 4.1 · 8-Crate 依赖拓扑：protocol/binding/auth/core 为纯逻辑无 I/O，transport 无协议语义，server 为唯一装配层</p>
     <table>
       <thead><tr><th>Crate</th><th>核心职责</th><th>架构硬约束</th></tr></thead>
       <tbody>
@@ -269,7 +633,24 @@
     </table>
 
     <!-- ==================== 3. 热路径原理 ==================== -->
-    <h2 id="sec-hotpath">4. 高并发与亚毫秒级转发热路径</h2>
+    <h2 id="sec-hotpath">5. 高并发与亚毫秒级转发热路径</h2>
+    <div class="mermaid">
+flowchart LR
+  P["mio::Poll<br/>Events::with_capacity(1024)"]
+  E["handle_client_payload / handle_relay_datagram"]
+  CB["ChannelData 快路径<br/>decode_channel_data 零分配"]
+  BUF["64 KiB 栈缓冲 send_buf"]
+  POOL["idle_relays 复用池 ≤512<br/>命中则不 bind()"]
+  TB["TokenBucket per-alloc<br/>burst = bps × 2"]
+  TICK["tick（20ms 兼 poll 超时）<br/>sweep_expired + user_bytes_snapshot"]
+  P --> E
+  E -->|"0x4000..=0x7FFF"| CB
+  CB -->|"encode_channel_data 直接写栈"| BUF
+  E -->|"Allocate"| POOL
+  E -->|"带宽判定"| TB
+  E --> TICK
+</div>
+<p class="diag-cap">图 5.1 · 热路径：单线程 Poll、ChannelData 零分配、relay socket 复用池、令牌桶限速与 tick 扫描</p>
     <ul>
       <li><strong>Relay Socket 复用池（<code>idle_relays</code>）</strong>：每次 <code>Allocate</code> 请求若向内核执行 <code>socket() + bind()</code> 系统调用，高并发下 P99 延迟可达 1.16 ms。QuickRelay 在释放 Allocation 时将已绑定的 UDP Relay Socket 归还至容量 512 的空闲复用池，使 Release 模式下 Allocate UDP 实测降至 <strong>P50 = 351 µs，P99 = 821 µs（&lt; 1 ms）</strong>。</li>
       <li><strong>ChannelData 零每包堆分配</strong>：Worker 线程在栈上持有固定 64 KB 缓冲区，收到 <code>0x4000..=0x7FFF</code> 帧时直接原地切片剥离/封装 4 字节 ChannelData 头并转发，单包零 <code>Vec</code> 分配。</li>
@@ -277,26 +658,81 @@
       <li><strong>Linux <code>SO_REUSEPORT</code> 回包修复（<code>Worker::clone_udp()</code>）</strong>：早期若在同端口新绑定回包 Socket，Linux 内核会把 ~50% 入站包哈希到回包 Socket 导致丢包。改为通过 <code>socket2::SockRef::try_clone()</code> 复制现有 fd 发送响应，彻底消除抢包。</li>
     </ul>
 
+    <h3>5.1 主循环与 tick 顺序（<code>turn_engine.rs</code> 权威）</h3>
+    <p>单线程 <code>mio::Poll</code> 主循环，<code>LISTENER_TOKEN=Token(0)</code>、<code>FIRST_RELAY_TOKEN=1</code>，poll 超时 20ms 兼作周期 tick。每轮顺序固定：</p>
+    <ol>
+      <li><code>set_draining()</code> + <code>set_default_max_bps()</code>（消费控制面读快照）</li>
+      <li><code>poll(&amp;mut events, 20ms)</code></li>
+      <li><code>now = unix_now_secs()</code></li>
+      <li><code>drain_tcp_events()</code>（TCP/TLS 前端事件）</li>
+      <li><code>drain_peer_events()</code>（RFC 6062 peer TCP）</li>
+      <li>events 迭代（就绪 socket 分发）</li>
+      <li><code>sweep_expired()</code>（最小堆过期回收）</li>
+      <li><code>sweep_pending_tcp()</code></li>
+      <li><code>population_counts()</code>（gauges 快照）</li>
+      <li><code>user_bytes_snapshot()</code> —— <strong>全循环唯一堆分配 + 锁</strong>（<code>Mutex&lt;HashMap&gt;</code> 同步到指标）</li>
+    </ol>
+    <p>method 分支顺序（<code>handle_client_payload</code>）：Binding（不认证不带 integrity）→ Send → Allocate → Refresh → CreatePermission → ChannelBind → Connect（<strong>异步</strong>：<code>pending_connect_tx</code> 挂起，待 peer TCP <code>Connected</code> 事件才回 0x010A；失败回 447）→ ConnectionBind（三态裁决 <code>CLIENT_MODE_FRAMED=0</code>/<code>RAW=1</code>/<code>BIND_REJECTED=2</code>）→ 未知方法静默丢弃。</p>
+    <div class="mermaid">
+flowchart TD
+    subgraph TICK["每一轮 tick（单线程，顺序固定）"]
+      T1["set_draining() + set_default_max_bps()<br/>消费控制面读快照"] --> T2["poll(&amp;mut events, 20ms)<br/>LISTENER_TOKEN=0 · FIRST_RELAY_TOKEN=1"] --> T3["now = unix_now_secs()"] --> T4["drain_tcp_events()<br/>TCP/TLS 前端事件"] --> T5["drain_peer_events()<br/>RFC 6062 peer TCP"] --> T6["events 迭代<br/>就绪 socket 分发"] --> T7["sweep_expired()<br/>最小堆过期回收"] --> T8["sweep_pending_tcp()"] --> T9["population_counts()<br/>gauges 快照"] --> T10["user_bytes_snapshot()<br/>全循环唯一堆分配 + 锁"]
+    end
+    T10 --> NEXT["进入下一轮 tick<br/>（20ms 同时充当 poll 超时）"]
+    subgraph MTH["method 分支顺序（handle_client_payload）"]
+      MB["Binding<br/>不认证不带 integrity"] --> MS["Send Indication"] --> MA["Allocate"] --> MR["Refresh"] --> MPC["CreatePermission"] --> MBC["ChannelBind"] --> MC["Connect<br/>异步：pending_connect_tx<br/>Connected 回 0x010A / 失败 447"] --> MBND["ConnectionBind<br/>三态 0/1/2"] --> MUNK["未知方法静默丢弃"]
+    end
+    T6 -. "分发到分支判定" .-> MB
+</div>
+    <p class="diag-cap">图 5.2 · 主循环 tick 十步顺序与 method 分支顺序：仅 user_bytes_snapshot 含堆分配与锁</p>
+
+    <h3>5.2 零分配快路径与限速不对称（务必区分）</h3>
+    <p><strong>c2p ChannelData</strong>（<code>turn_engine.rs:789-825</code>）：快路径在前，<code>decode_channel_data</code> 返回借用切片零分配；授权失败 <code>dropped_packets+=1</code> 且不回应。<code>handle_relay_datagram</code>（L1265-1316）是零分配快路径核心——<code>encode_channel_data(ch, data, pad, send_buf)</code> 直接写 64KiB 栈缓冲；<code>pad = five_tuple.transport != ClientTransport::Udp</code>（TCP/TLS 强制 4B pad）。仅 Data Indication 分支 <code>data.to_vec()</code> 必然堆分配。</p>
+    <p><strong>限速不对称</strong>：<code>authorize_channel_to_peer</code>（<code>shard.rs:976</code>）与 <code>authorize_peer_to_client</code>（<code>shard.rs:1010</code>）只用 <code>alloc.rate_limiter</code>（per-alloc 单层）；仅 <code>authorize_client_to_peer</code>（<code>shard.rs:621</code>）走 <code>allow_relay_bytes</code>（per-alloc + per-user 双层，<code>shard.rs:244-263</code>）。</p>
+    <p><strong>计数不对称</strong>：c2p ChannelData 快路径（L811-815）<strong>不</strong>调 <code>note_relayed</code>；Send Indication 路径调（L864）；p2c 两条都调。这是有意为之——快路径省掉原子写。</p>
+    <p><strong>TokenBucket</strong>（<code>rate_limit.rs:6-11</code>）：<code>burst_bytes = bytes_per_sec × 2</code>、按<strong>秒</strong>粒度补币、<code>bytes_per_sec==0</code> 恒放行、<code>#[derive(Clone, Copy)]</code>。</p>
+    <div class="mermaid">
+flowchart TD
+    subgraph F["转发路径与分配成本"]
+      C["客户端 → Peer"] --> C1{"带通道号？"}
+      C1 -- "是（快路径）" --> C2["handle_client_payload<br/>decode_channel_data 借用切片<br/>零分配 · L811-815 不调 note_relayed"]
+      C1 -- "否" --> C3["Send Indication 路径<br/>调 note_relayed（L864）"]
+      P["Peer → 客户端"] --> P1{"已绑定通道？"}
+      P1 -- "是" --> P2["handle_relay_datagram（L1265-1316）<br/>encode_channel_data 写 64KiB 栈缓冲<br/>pad = transport != Udp（TCP/TLS 强制 4B pad）"]
+      P1 -- "否" --> P3["Data Indication 分支<br/>data.to_vec() 必然堆分配"]
+    end
+    subgraph R["限速与计数不对称"]
+      R1["authorize_channel_to_peer :976<br/>authorize_peer_to_client :1010<br/>per-alloc 单层"]
+      R2["authorize_client_to_peer :621<br/>allow_relay_bytes :244-263<br/>per-alloc + per-user 双层"]
+      R3["TokenBucket（rate_limit.rs:6-11）<br/>burst = bps × 2 · 秒粒度补币<br/>bps==0 恒放行 · Clone+Copy"]
+      R1 -. "仅单层" .-> R3
+      R2 -. "双层" .-> R3
+    end
+    C2 -. "快路径省原子写" .-> R1
+    C3 -. "逐包查 + 计数" .-> R2
+</div>
+    <p class="diag-cap">图 5.3 · 零分配快路径与限速/计数不对称：c2p 与 p2c 快路径均零分配，Data Indication 必然堆分配；c2p 单层限速且快路径不计数</p>
+
     <!-- ==================== 5. QuickMeet 配合 ==================== -->
-    <h2 id="sec-quickmeet">5. 与 QuickMeet 的配合：WebRTC 信令、ICE 选路与临时凭证</h2>
+    <h2 id="sec-quickmeet">6. 与 QuickMeet 的配合：WebRTC 信令、ICE 选路与临时凭证</h2>
     <p>QuickMeet 负责<strong>会议业务与信令</strong>（房间、SDP 交换、ICE candidate 下发），QuickRelay 负责<strong>媒体传输底座</strong>（NAT 映射、TURN 中继、鉴权与限流）。两者不是强耦合的集群成员，而是通过标准 WebRTC 信令与 HTTP 观测接口协作。</p>
-    <pre><code>浏览器/App                QuickMeet 信令服务 (:8081)              QuickRelay 集群
-    │  加入房间 / SDP offer      │                                    │
-    │ ─────────────────────────►│                                    │
-    │                           │ ① GET /readyz、/metrics 选最低负载实例│
-    │                           │ ────────────────────────────────────►│ :9090
-    │                           │ ② 用 static_auth_secret 签发 Ephemeral│
-    │                           │    临时用户名/凭证（HMAC-SHA1）       │
-    │  下发 ICE servers:         │                                    │
-    │  turn:host:3478?transport=udp/tcp, turns:host:5349             │
-    │  username=timestamp:user, credential=...                       │
-    │ ◄─────────────────────────│                                    │
-    │                                                               │
-    │ ③ ICE: STUN Binding / Allocate / CreatePermission / ChannelBind│
-    │ ──────────────────────────────────────────────────────────────►│ :3478
-    │ ④ 媒体经 ChannelData 中继到对端 / 其他 SFU 或 Peer               │
-    │ ◄══════════════════════ RTP/RTCP 媒体 ═════════════════════════►│ relay 端口段</code></pre>
-    <h3>5.1 三个协作接口</h3>
+    <div class="mermaid">
+sequenceDiagram
+    autonumber
+    participant BR as 浏览器/App
+    participant QM as QuickMeet 信令服务 (:8081)
+    participant QR as QuickRelay 集群
+    BR->>QM: 加入房间 / SDP offer
+    QM->>QR: ① GET /readyz、/metrics 选最低负载实例 (:9090)
+    QM->>QR: ② 用 static_auth_secret 签发 Ephemeral 临时用户名/凭证（HMAC-SHA1）
+    QM-->>BR: 下发 ICE servers：turn:host:3478?transport=udp/tcp, turns:host:5349<br/>username=timestamp:user, credential=...
+    BR->>QR: ③ ICE: STUN Binding / Allocate / CreatePermission / ChannelBind (:3478)
+    QR-->>BR: 200 OK + XOR-RELAYED-ADDRESS
+    BR->>QR: ④ 媒体经 ChannelData 中继到对端 / 其他 SFU 或 Peer
+    QR-->>BR: RTP/RTCP 媒体（relay 端口段）
+</div>
+    <p class="diag-cap">图 6.1 · QuickMeet 协作：信令选路、Ephemeral 凭证签发，客户端经 QuickRelay 中继媒体</p>
+    <h3>6.1 三个协作接口</h3>
     <table>
       <thead><tr><th>接口</th><th>方向</th><th>作用</th><th>注意事项</th></tr></thead>
       <tbody>
@@ -308,18 +744,48 @@
     <p>本地联调可运行 <code>scripts/start-stack.ps1</code>：同时拉起 QuickRelay（TURN + <code>/admin</code>）与 QuickMeet 信令（<code>:8081</code>）。生产上建议由 QuickMeet 的调度层或独立负载均衡完成实例选择，而不是让客户端固定写死某一台。</p>
 
     <!-- ==================== 6. WireGuard 配合 ==================== -->
-    <h2 id="sec-wg-topo">6. 与 WireGuard 的配合：wg-turn-proxy 把 UDP 隧道套进 TURN</h2>
+    <h2 id="sec-wg-topo">7. 与 WireGuard 的配合：wg-turn-proxy 把 UDP 隧道套进 TURN</h2>
+    <div class="mermaid">
+sequenceDiagram
+  autonumber
+  participant WGA as WG Peer A
+  participant PRA as wg-turn-proxy A
+  participant QR as QuickRelay
+  participant PRB as wg-turn-proxy B
+  participant WGB as WG Peer B
+  WGA->>PRA: 裸 WG UDP（Endpoint=127.0.0.1:51821）
+  PRA->>QR: Allocate + CreatePermission + ChannelBind
+  QR-->>PRA: 200 OK + relay 地址
+  PRA->>QR: ChannelData(channel=0x4000, +4B)
+  QR-->>PRB: relay socket → ChannelData
+  PRB->>WGB: 解包还原裸 WG UDP
+  WGB-->>PRB: 回复
+  PRB->>QR: ChannelData
+  QR-->>PRA: relay socket → ChannelData
+  PRA-->>WGA: 还原 WG UDP
+</div>
+<p class="diag-cap">图 7.1 · wg-turn-proxy 端到端时序：A 端裸 WG UDP 经 Allocate/ChannelBind 进 TURN，B 端解包还原</p>
     <p>WireGuard 本身只做 UDP 封装，遇到对称 NAT、UDP 被封或双方无法直连时需要中继。<code>wg-turn-proxy</code> 是随 QuickRelay 发布的轻量用户态代理：对本机 WireGuard 表现为一个普通 UDP 端点，对 QuickRelay 则表现为标准 TURN 客户端。</p>
-    <pre><code>节点 A WireGuard                节点 A wg-turn-proxy                         QuickRelay
- 10.66.0.1/24        UDP 裸包      127.0.0.1:51821                               :3478/udp
- MTU 1380  ─────────────────────►  │ Allocate/CreatePermission/ChannelBind ─────► │
- Endpoint=127.0.0.1:51821          │ ChannelData(channel=0x4000, +4B) ──────────► │ relay socket
-                                   │ ◄────────────── ChannelData ───────────────── │
-                                                                                  │
-节点 B WireGuard                节点 B wg-turn-proxy                            │
- 10.66.0.2/24  ◄── 解包还原 ────  │ ◄──── ChannelData(+4B) ────────────────────────┘
- Endpoint=127.0.0.1:51821          │ ──── ChannelData ────────────────────────────►</code></pre>
-    <h3>6.1 建立步骤与关键参数</h3>
+    <div class="mermaid">
+sequenceDiagram
+    autonumber
+    participant WGA as 节点 A WireGuard<br/>10.66.0.1/24 MTU 1380<br/>Endpoint=127.0.0.1:51821
+    participant PRA as 节点 A wg-turn-proxy<br/>127.0.0.1:51821
+    participant QR as QuickRelay<br/>:3478/udp
+    participant PRB as 节点 B wg-turn-proxy
+    participant WGB as 节点 B WireGuard<br/>10.66.0.2/24<br/>Endpoint=127.0.0.1:51821
+    WGA->>PRA: UDP 裸包（MTU 1380）
+    PRA->>QR: Allocate / CreatePermission / ChannelBind
+    QR-->>PRA: 200 OK + relay 地址
+    PRA->>QR: ChannelData(channel=0x4000, +4B)
+    QR->>PRB: relay socket → ChannelData(+4B)
+    PRB-->>WGB: 解包还原裸 WG UDP
+    WGB-->>PRB: 回复裸 WG UDP
+    PRB->>QR: ChannelData(+4B)
+    QR->>PRA: relay socket → ChannelData
+</div>
+    <p class="diag-cap">图 7.2 · 数据面拓扑：A/B 两端 wg-turn-proxy 经 TURN ChannelData 桥接，QuickRelay 在中间做中继</p>
+    <h3>7.1 建立步骤与关键参数</h3>
     <ol>
       <li>QuickRelay 配置 <code>[auth]</code> 用户或 <code>static_auth_secret</code>，并确保 <code>turn.relay_ip</code> 是对端可达地址、relay 端口段已放行。</li>
       <li>节点 A 启动代理：<code>wg-turn-proxy --turn-server &lt;QR&gt;:3478 --username &lt;u&gt; --password &lt;p&gt; --listen 127.0.0.1:51821 --peer-relay &lt;B 的 relay 地址&gt;</code>，从日志取得本节点 <code>allocated_relay</code>。</li>
@@ -329,7 +795,22 @@
     <div class="callout"><strong>边界：</strong>每个 <code>wg-turn-proxy</code> 进程面向一个对端 relay 地址和一个 channel；它不是 WireGuard 的多对多路由替代。多对多组网应为每个 Peer 启独立代理/端口，或由上层编排。代理内部会定期 <code>Refresh</code>，但 WireGuard 的 <code>PersistentKeepalive</code> 仍建议开启以维持 NAT 映射。</div>
 
     <!-- ==================== 7. coturn 对比 ==================== -->
-    <h2 id="sec-coturn">7. 与 coturn 的对比：定位、协议、性能与迁移</h2>
+    <h2 id="sec-coturn">8. 与 coturn 的对比：定位、协议、性能与迁移</h2>
+    <div class="mermaid">
+flowchart LR
+  COT["coturn<br/>C · OpenSSL + libevent"]
+  QR["QuickRelay<br/>Rust · rustls + mio + Tokio"]
+  DEP["依赖链"]
+  PERF["延迟基准<br/>Allocate UDP P99 ≈ 821 µs"]
+  CFG["配置模型<br/>turnserver.conf vs TOML"]
+  COT -->|"GPL 许可 · 多后端可选"| DEP
+  QR -->|"零 GPL · 单 binary"| DEP
+  COT --> PERF
+  QR --> PERF
+  COT --> CFG
+  QR --> CFG
+</div>
+<p class="diag-cap">图 8.1 · 与 coturn 对比：定位同为 WebRTC 主路径 TURN，QuickRelay 以 Rust 安全性与可观测性提供兼容替代</p>
     <p>coturn 是成熟的 C 语言 TURN/STUN 实现，覆盖大量历史扩展与操作系统平台；QuickRelay 的目标是<strong>在 WebRTC 主路径上以 Rust 安全性和可观测性提供 coturn 兼容替代</strong>，并针对私有云/容器化部署简化配置。二者不是「功能完全一一等价」的关系，迁移前应核对自己用到的扩展。</p>
     <table>
       <thead><tr><th>维度</th><th>coturn</th><th>QuickRelay</th><th>迁移/选型提示</th></tr></thead>
@@ -345,7 +826,7 @@
         <tr><td>典型附加能力</td><td>长期维护的 NAT 行为发现、多种数据库、TURN REST API 等</td><td>QuickMeet 临时凭证联动、wg-turn-proxy、SSRF 目标防护、端口段冲突启动自检</td><td>WireGuard over TURN 是 QuickRelay 的场景化工具，不是 coturn 自带等价物</td></tr>
       </tbody>
     </table>
-    <h3>7.1 从 coturn 迁移的检查清单</h3>
+    <h3>8.1 从 coturn 迁移的检查清单</h3>
     <ol>
       <li><strong>端口</strong>：确认 3478/udp、3478/tcp、5349/tcp 与 relay 段在防火墙/安全组的映射；云主机填正确的 <code>relay_ip</code>。</li>
       <li><strong>认证</strong>：对齐 <code>realm</code>、<code>static_auth_secret</code>、长期用户与 <code>auth_namespace</code>；用 QuickMeet 实际签发的凭证做一次 Allocate 验证。</li>
@@ -356,7 +837,7 @@
     </ol>
 
     <!-- ==================== 8. quickrelay CLI 参数 ==================== -->
-    <h2 id="sec-cli">8. <code>quickrelay</code> CLI 命令行与环境变量参考</h2>
+    <h2 id="sec-cli">9. <code>quickrelay</code> CLI 命令行与环境变量参考</h2>
     <p>定义于 <code>crates/quickrelay-server/src/main.rs::Cli</code>：</p>
     <table>
       <thead><tr><th>参数 / 环境变量</th><th>类型 / 默认值</th><th>详细作用与原理</th></tr></thead>
@@ -372,7 +853,7 @@
     </table>
 
     <!-- ==================== 5. wg-turn-proxy CLI 参数 ==================== -->
-    <h2 id="sec-wg-cli">9. <code>wg-turn-proxy</code>（WireGuard TURN 穿透代理）CLI 参数参考</h2>
+    <h2 id="sec-wg-cli">10. <code>wg-turn-proxy</code>（WireGuard TURN 穿透代理）CLI 参数参考</h2>
     <p>定义于 <code>crates/quickrelay-server/src/bin/wg_turn_proxy.rs</code>，用于将 WireGuard UDP 流量封装为 RFC 5766 4 字节头 ChannelData 穿透双端对称 NAT 与企业防火墙：</p>
     <table>
       <thead><tr><th>CLI 参数</th><th>类型 / 默认值</th><th>详细作用与原理</th></tr></thead>
@@ -386,11 +867,11 @@
       </tbody>
     </table>
 
-    <!-- ==================== 6. 全量 TOML 参数字典 ==================== -->
-    <h2 id="sec-config">10. 全量 TOML 静态配置参数字典（<code>QuickRelayConfig</code> 6 大分段）</h2>
+    <!-- ==================== 10. 全量 TOML 参数字典 ==================== -->
+    <h2 id="sec-config">11. 全量 TOML 静态配置参数字典（<code>QuickRelayConfig</code> 6 大分段）</h2>
     <p>所有结构体均带有 <code>#[serde(deny_unknown_fields)]</code> 强约束，拼写错误在启动期即刻拦截（定义于 <code>crates/quickrelay-config/src/lib.rs</code>）：</p>
 
-    <h3>6.1 <code>[server]</code> — 实例标识与内核缓冲</h3>
+    <h3>11.1 <code>[server]</code> — 实例标识与内核缓冲</h3>
     <table>
       <thead><tr><th>TOML 字段</th><th>类型 / 默认值</th><th>原理与约束</th></tr></thead>
       <tbody>
@@ -403,22 +884,24 @@
       </tbody>
     </table>
 
-    <h3>6.2 <code>[turn]</code> — 中继端口池、配额与过载重定向</h3>
+    <h3>11.2 <code>[turn]</code> — 中继端口池、配额与过载重定向</h3>
     <table>
       <thead><tr><th>TOML 字段</th><th>类型 / 默认值</th><th>原理与约束</th></tr></thead>
       <tbody>
         <tr><td><code>turn.relay_ip</code></td><td><code>IpAddr</code> / <code>127.0.0.1</code></td><td>在 <code>XOR-RELAYED-ADDRESS</code> 中对外通告的中继 IP。<strong>云服务器部署务必填写公网 EIP（如 <code>120.48.95.95</code>）</strong>。</td></tr>
+        <tr><td><code>turn.relay_advertise_ip</code></td><td><code>Option&lt;IpAddr&gt;</code> / <code>None</code></td><td>1:1 NAT 场景下单独指定对外的公网 IP，而 <code>relay_ip</code> 仍用本机内网 IP 绑定 socket。<strong>不配置时回退用 <code>relay_ip</code></strong>（见 <code>13.4</code> advertised_addr 逻辑）。</td></tr>
         <tr><td><code>turn.min_port</code> / <code>max_port</code></td><td><code>u16</code> / <code>49152</code>..<code>65535</code></td><td>本实例独占的 TURN 中继 UDP 端口池闭区间（需满足 <code>0 &lt; min_port &lt;= max_port</code>），云安全组需同步放行此 UDP 端口段。</td></tr>
         <tr><td><code>turn.peer_relay_ranges</code></td><td><code>Vec&lt;(u16, u16)&gt;</code> / <code>[]</code></td><td>同宿主机其他 QuickRelay 实例的中继端口段列表。启动期 <code>PortPool::ranges_overlap</code> 会执行严格互斥校验，若发现任意端口重叠立即拒绝启动。</td></tr>
         <tr><td><code>turn.max_allocations</code></td><td><code>usize</code> / <code>5000</code></td><td>本实例最大并发 TURN Allocation 上限（必须 `&gt; 0`）。</td></tr>
         <tr><td><code>turn.max_allocations_per_user</code></td><td><code>usize</code> / <code>64</code></td><td>单用户并发 Allocation 配额（对应 coturn <code>user-quota</code>），防单账号耗尽端口池。</td></tr>
         <tr><td><code>turn.max_bps</code></td><td><code>u64</code> / <code>0</code></td><td>单 Allocation 令牌桶限速阈值（字节/秒），<code>0</code> 表示不限速（对应 coturn <code>max-bps</code>）。</td></tr>
+        <tr><td><code>turn.max_bps_per_user_total</code></td><td><code>u64</code> / <code>0</code></td><td>单用户<strong>聚合</strong>限速（字节/秒），叠加在 <code>max_bps</code> 之上，N:N 组网下防单个用户多路中继耗尽整池带宽。</td></tr>
         <tr><td><code>turn.alternate_server</code></td><td><code>Option&lt;SocketAddr&gt;</code> / <code>None</code></td><td>当本实例满载或进入优雅排空（Drain）状态时，向新 <code>Allocate</code> 请求返回 <code>300 Try Alternate</code> + <code>ALTERNATE-SERVER</code> 引导客户端无缝切换至该备选节点。</td></tr>
         <tr><td><code>turn.allow_udp_relay</code> / <code>allow_tcp_relay</code></td><td><code>bool</code> / <code>true</code></td><td>UDP / TCP 中继转发总开关（支持通过控制面 REST API 运行期动态热切换）。</td></tr>
       </tbody>
     </table>
 
-    <h3>6.3 <code>[tls]</code>、<code>[auth]</code>、<code>[rest]</code>、<code>[metrics]</code></h3>
+    <h3>11.3 <code>[tls]</code>、<code>[auth]</code>、<code>[rest]</code>、<code>[metrics]</code></h3>
     <table>
       <thead><tr><th>TOML 字段</th><th>类型 / 默认值</th><th>原理与约束</th></tr></thead>
       <tbody>
@@ -432,32 +915,118 @@
         <tr><td><code>rest.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>false</code>) / <code>127.0.0.1:8081</code></td><td>控制面管理 REST API 与 <code>/admin</code> 控制台开关（默认仅监听本机回环）。</td></tr>
         <tr><td><code>rest.bearer_token</code> / <code>hmac_secret</code></td><td><code>Option&lt;String&gt;</code></td><td>控制面 Bearer Token 与 HMAC-SHA256 双鉴权密钥（<code>rest.enabled = true</code> 时至少配置其一，否则拒绝启动）。</td></tr>
         <tr><td><code>rest.hmac_max_skew_secs</code></td><td><code>u64</code> / <code>30</code></td><td>HMAC 请求时间戳允许的最大时钟偏移秒数，防重放攻击。</td></tr>
+        <tr><td><code>rest.ephemeral_secret</code></td><td><code>Option&lt;String&gt;</code> / <code>None</code></td><td>签发临时 TURN 凭证（<code>POST /api/v1/credentials</code>）的共享密钥；<strong>缺省时回退用 <code>auth.static_auth_secret</code></strong>，使二者只需配一处。</td></tr>
+        <tr><td><code>rest.realm</code></td><td><code>Option&lt;String&gt;</code> / <code>None</code></td><td>签发凭证中 <code>REALM</code> 属性回显给客户端的认证域；<strong>缺省时回退用 <code>auth.realm</code></strong>，多租户可在此指定独立 realm。</td></tr>
         <tr><td><code>metrics.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>true</code>) / <code>127.0.0.1:9090</code></td><td>Prometheus <code>/metrics</code>、<code>/healthz</code>、<code>/readyz</code> 暴露地址。</td></tr>
       </tbody>
     </table>
 
     <!-- ==================== 7. 安全与认证 ==================== -->
-    <h2 id="sec-auth">11. 认证机制、Nonce 隔离与 SSRF 内网防护</h2>
+    <h2 id="sec-auth">12. 认证机制、Nonce 隔离与 SSRF 内网防护</h2>
+    <div class="mermaid">
+flowchart TD
+  R["客户端请求<br/>USERNAME + MESSAGE-INTEGRITY"]
+  LK["lookup_key 四级分派"]
+  S1["① RuntimeTemp<br/>REST 动态临时密钥"]
+  S2["② 静态用户表<br/>users = [user:password]"]
+  S3["③ Ephemeral<br/>HMAC-SHA1 timestamp:user"]
+  S4["④ StaticKey<br/>RFC 6061"]
+  NT["NonceManager<br/>59B <ts>.<inst>.<seq>.<mac>"]
+  MAC["HMAC-SHA1/256<br/>subtle::ConstantTimeEq"]
+  ERR["401 / 420 Stale Nonce / 438"]
+  R --> LK
+  LK --> S1
+  LK --> S2
+  LK --> S3
+  LK --> S4
+  LK --> NT
+  NT -->|"校验失败"| ERR
+  LK -->|"MAC 比对"| MAC
+  MAC -->|"通过"| OK["放行 → 状态机"]
+</div>
+<p class="diag-cap">图 12.1 · 认证链路：四级密钥分派 + Nonce 多实例隔离 + 恒定时间 MAC 比对</p>
     <ul>
       <li><strong>三模式鉴权与恒定时间比对</strong>：支持 RFC 5389 Long-term MD5、RFC 8489 SHA-256、coturn 风格 Ephemeral 临时凭证（<code>timestamp:user</code> + <code>HMAC-SHA1</code>）。所有 MAC 校验均使用 <code>subtle::ConstantTimeEq</code> 消除侧信道计时泄漏。</li>
       <li><strong>SSRF 守卫</strong>：在 <code>CreatePermission</code> 与 <code>ChannelBind</code> 阶段，<code>quickrelay-core</code> 自动拦截指向云元数据网段 <code>169.254.0.0/16</code>、多播地址与受限地址的中继目标，并按 RFC 6156 拦截跨地址族（IPv4/IPv6）非法请求（返回 <code>440 Address Family not Supported</code>）。</li>
     </ul>
 
+    <h3>12.1 Nonce 多实例隔离与防重放（<code>nonce.rs</code> 权威）</h3>
+    <p><strong>格式</strong>：ASCII 59 字节 <code>&lt;ts_16hex&gt;.&lt;inst_8hex&gt;.&lt;seq_16hex&gt;.&lt;mac_16hex&gt;</code>。校验（L77-104）：过期 <code>now&gt;ts+ttl</code>、未来时间戳容差 <strong>5 秒</strong>、HMAC-SHA256 前 8 字节常数时间比较；<code>REPLAY_TABLE_CAP=65_536</code>。</p>
+    <p><strong>实例隔离</strong>：<code>mac_key = HMAC-SHA256(salt, "quickrelay-nonce:"+instance_id)</code>，<code>instance_tag</code> 嵌入 nonce；<strong><code>auth_namespace</code> 仅存储暴露、未参与密钥派生</strong>（防止跨命名空间误配导致 401）。</p>
+
+    <h3>12.2 密钥四级分派与长期密钥（<code>provider.rs</code> / <code>key.rs</code>）</h3>
+    <p><code>lookup_key</code>（L215-267）顺序：RuntimeTemp（REST 动态）→ 静态用户表 → Ephemeral（用户名 <code>&lt;expiry&gt;:&lt;user&gt;</code>，密码 <code>base64(HMAC-SHA1(secret, username))</code>）→ StaticKey（RFC 6061）。用户表解析 <code>split_once(':')</code> 在 <code>main.rs:437-441</code>（server 层非 auth 层）。长期密钥：<code>key.rs:24-32</code> MD5、<code>key.rs:36-47</code> SHA-256，<code>derive_long_term</code>（<code>provider.rs:182-187</code>）按 <code>IntegrityAlgorithm</code> 分派。</p>
+    <p><strong>算法协商</strong>：由收到哪个属性决定（<code>turn_engine.rs:1330-1338</code>）——出现 <code>MessageIntegritySha256</code> 则用 Sha256，否则默认 Sha1。MI 属性码 <code>0x0008</code>/<code>0x001C</code>；值长 20/32，SHA256 允许截断到 16 且须 <code>%4==0</code>。</p>
+
+    <h3>12.3 消息构建与属性表（<code>message.rs</code> / <code>integrity.rs</code>）</h3>
+    <p><code>parse</code>（L367-483）：属性步长 <code>4+value_len+(4-value_len%4)%4</code>；MI-SHA256 长度规则是<strong>结构性</strong>的（值解码前判定）；FINGERPRINT 必须最后。<code>build_response</code>（L524-565）强制顺序：普通属性 → MI → FINGERPRINT。<code>attribute_offset</code>（<code>integrity.rs:268-291</code>）仅按长度走属性表找第一个 MI；<code>mac_input</code>（L197-222）修补 message-length 为 <code>(attr_off+4+mac_len)-20</code>；<code>verify</code>（L225-244）用 <code>subtle::ConstantTimeEq</code>。</p>
+    <p><strong>已注册属性共 43 个</strong>。XOR 端口密钥 <code>0x2112</code>；IPv4 密钥=magic cookie，IPv6 密钥=cookie+完整 12 字节 txid。<code>TransactionId([u8;12])</code>，<code>random()</code> 用 rand crate 线程 RNG 填充。错误映射：<code>RateLimited → 486</code>（<code>error.rs:53</code>，因 429 属 HTTP 不得出现在 STUN 响应）。</p>
+    <p><strong>失败应答</strong>：<code>send_auth_error</code>（<code>turn_engine.rs:1352-1371</code>）每次失败<strong>重新签发 fresh nonce</strong>，带 REALM/NONCE，不带 MI。</p>
+
+    <h3>12.4 SSRF 守卫：Peer IP 网段拦截（<code>is_peer_ip_denied</code>，<code>shard.rs:92-118</code> 权威）</h3>
+    <p>公网 TURN 节点最大的 SSRF 风险点是：客户端可任意指定 <code>CreatePermission</code> / <code>ChannelBind</code> / <code>Send</code> 的 Peer IP，从而借服务器之手向内网元数据服务、链路本地网段或多播组发包。QuickRelay 在授权前对目标 Peer IP 做一次无副作用网段判定：</p>
+    <div class="mermaid">
+flowchart TD
+    P["Peer IP（来自 CreatePermission / ChannelBind / Send）"] --> Q{"is_peer_ip_denied(ip)"}
+    Q -- "是" --> DENY["拒绝授权<br/>CreatePermission/ChannelBind → 403 Forbidden"]
+    subgraph BAD["拦截网段（恒拒，无开关）"]
+      B1["0.0.0.0 / 未指定地址<br/>ip.is_unspecified()"]
+      B2["多播 224.0.0.0/4 · ff00::/8<br/>ip.is_multicast()"]
+      B3["链路本地 169.254.0.0/16 · fe80::/10<br/>ip.is_link_local()"]
+      B4["广播地址<br/>ip.is_broadcast()"]
+    end
+    Q -- "否" --> LOOP{"loopback 127.0.0.0/8<br/>或 ::1？"}
+    LOOP -- "是" --> SW{"allow_loopback_peer<br/>开关（默认 false = 放行）"}
+    SW -- "false（默认）" --> ALLOW["放行授权<br/>写入 permission / channel 表"]
+    SW -- "true" --> DENY
+    LOOP -- "否" --> ALLOW
+    Q -. "拦截依据" .-> BAD
+</div>
+    <p class="diag-cap">图 12.2 · SSRF 守卫：四类地址恒拒，loopback 受开关控制（默认放行以支持本机冒烟）</p>
+    <div class="callout"><strong>公网部署要点：</strong>默认配置下 <code>loopback</code> 放行是为本机冒烟测试保留的。若实例部署在公网且需要阻止一切指向本机的中继，应显式把 <code>allow_loopback_peer</code> 置为 <code>true</code>（按开关语义启用拦截）。元数据服务 <code>169.254.169.254</code> 落在 <code>169.254.0.0/16</code> 链路本地网段内，恒被拦截，无法借 TURN 读取云元数据。</div>
+
     <!-- ==================== 12. 集群模式 ==================== -->
-    <h2 id="sec-scale">12. 集群模式：Share-Nothing 多实例横向扩展</h2>
+    <h2 id="sec-scale">13. 集群模式：Share-Nothing 多实例横向扩展</h2>
+    <div class="mermaid">
+flowchart LR
+  LB["QuickMeet 调度 / LB<br/>按 /readyz + /metrics 选路"]
+  A["QuickRelay #1<br/>relay 49152-51999<br/>nonce salt #1"]
+  B["QuickRelay #2<br/>relay 52000-53999<br/>nonce salt #2"]
+  C["QuickRelay #3<br/>relay 54000-55999<br/>nonce salt #3"]
+  PEER["Peer / 对端 / WG 节点"]
+  LB --> A
+  LB --> B
+  LB --> C
+  A -.->|"300 Try Alternate<br/>满载或 drain 时"| B
+  A --> PEER
+  B --> PEER
+  C --> PEER
+</div>
+<p class="diag-cap">图 13.1 · Share-Nothing 集群：各实例状态表互不复制，端口段互斥，nonce 实例隔离，过载走 300 重定向</p>
     <p>QuickRelay 的「集群」不是带中心协调、一致性哈希或状态复制的强一致集群，而是<strong>一组对等、互不共享 TURN 状态的独立实例</strong>，由 QuickMeet 调度层、DNS、GSLB 或四层负载均衡把客户端分配到不同实例。这样数据面不需要跨节点锁与状态同步，单包路径仍然只访问本进程的 AllocShard。</p>
-    <pre><code>                    QuickMeet 调度 / LB（按 /readyz + /metrics 选路）
-        ┌──────────────────────┬──────────────────────┬──────────────────────┐
-        ▼                      ▼                      ▼                      ▼
-  QuickRelay #1          QuickRelay #2          QuickRelay #3          QuickRelay #N
-  instance_id=qr-1       instance_id=qr-2       instance_id=qr-3       ...
-  relay 49152–51999      relay 52000–53999      relay 54000–55999      段互斥
-  nonce salt #1          nonce salt #2          nonce salt #3
-  alloc/perm/channel     alloc/perm/channel     alloc/perm/channel
-  全部进程内、不复制      全部进程内、不复制      全部进程内、不复制
-        │                      │                      │
-        └──────────────► Peer / WebRTC 对端 / WireGuard 节点 ◄──────────────┘</code></pre>
-    <h3>12.1 节点配置规则</h3>
+    <div class="mermaid">
+flowchart TB
+    LB["QuickMeet 调度 / LB<br/>（按 /readyz + /metrics 选路）"]
+    subgraph INST["Share-Nothing 多实例（无中心协调、无状态复制）"]
+        direction LR
+        N1["QuickRelay #1<br/>instance_id=qr-1<br/>relay 49152–51999<br/>nonce salt #1<br/>alloc/perm/channel 全部进程内"]
+        N2["QuickRelay #2<br/>instance_id=qr-2<br/>relay 52000–53999<br/>nonce salt #2<br/>alloc/perm/channel 全部进程内"]
+        N3["QuickRelay #3<br/>instance_id=qr-3<br/>relay 54000–55999<br/>nonce salt #3<br/>alloc/perm/channel 全部进程内"]
+        NX["QuickRelay #N<br/>…<br/>段互斥<br/>…<br/>alloc/perm/channel 全部进程内"]
+        N1 --> N2 --> N3 --> NX
+    end
+    PE["Peer / WebRTC 对端 / WireGuard 节点"]
+    LB --> N1
+    LB --> N2
+    LB --> N3
+    LB --> NX
+    N1 <--> PE
+    N2 <--> PE
+    N3 <--> PE
+    NX <--> PE
+</div>
+    <p class="diag-cap">图 13.2 · 集群拓扑：调度层按 /readyz+/metrics 把客户端分发到实例，各实例 relay 端口段互斥、状态互不复制</p>
+    <h3>13.1 节点配置规则</h3>
     <table>
       <thead><tr><th>项目</th><th>要求</th><th>原因</th></tr></thead>
       <tbody>
@@ -469,13 +1038,13 @@
         <tr><td>健康检查</td><td>LB 探测 <code>/readyz</code>，指标采集 <code>/metrics</code>；控制面只在内网开放</td><td>及时摘除 drain/故障节点，按 allocation 数与带宽做负载判断</td></tr>
       </tbody>
     </table>
-    <h3>12.2 扩容、摘除与故障行为</h3>
+    <h3>13.2 扩容、摘除与故障行为</h3>
     <ol>
       <li><strong>扩容</strong>：启动新实例并分配新的 relay 子段 → 加入 LB/调度器 → <code>/readyz</code> 通过后接收新会话。容量近似线性叠加：<code>总容量 = 实例数 × 单实例实测容量</code>。</li>
       <li><strong>优雅 drain</strong>：调用 <code>POST /api/v1/drain</code>（或等效运维操作）→ <code>/readyz</code> 返回 503，LB 停止派发新连接；新 Allocate 在配置了 <code>alternate_server</code> 时收到 <code>300</code>，否则在满载/排空策略下收到 <code>508</code>；<strong>已有 allocation 与媒体转发继续保留</strong>，直到通话结束或 Lifetime 到期，再下线进程。</li>
       <li><strong>实例故障</strong>：该节点上的 allocation / permission / channel / nonce 表全部丢失，<strong>不能迁移到其他节点</strong>；客户端 ICE 检查失败后重新收集 candidate、重新 Allocate（与 coturn 单机故障行为一致）。</li>
     </ol>
-    <h3>12.3 明确不支持的三件事</h3>
+    <h3>13.3 明确不支持的三件事</h3>
     <ul>
       <li><strong>不复制会话状态</strong>：allocation、permission、channel、限速桶、nonce 防重放表均不在实例间同步，也不依赖 Redis/数据库。</li>
       <li><strong>不支持连接/分配迁移</strong>：不能把运行中的 TURN allocation 从 A 无缝搬到 B；扩缩容只影响新建会话， drain 依靠存量自然结束。</li>
@@ -483,8 +1052,75 @@
     </ul>
     <div class="callout"><strong>容量口径：</strong>单实例约 5,000 allocation / &lt; 16 MB 状态表是 10× 抗突发设计余量，不是集群上限，也不是「单机 20 万并发」承诺。500 路视频 → 1 实例；2,500 路 → 约 5 实例（每实例按 500 路规划并保留余量），实际以压测拐点和带宽为准。</div>
 
+    <h3>13.4 Allocate 裁决链（<code>shard.rs:293-442</code> 权威）</h3>
+    <p><code>Allocate</code> 按 9 个分支顺序裁决：① transport 白名单（拒绝不支持的）→ ② TCP-on-UDP 拒绝 → ③ 重复分配（<code>437</code>）→ ④ MOBILITY 迁移（歧义时<strong>拒绝而非猜</strong>）→ ⑤ 容量/drain（有 alternate 回 <code>300</code>，否则 <code>508</code>）→ ⑥ 每用户配额（<code>300</code> 或 <code>486</code>）→ ⑦ 端口分配（<code>300</code> 或 <code>508</code>）→ ⑧ LIFETIME <code>.clamp(1,3600)</code>（Refresh 用 <code>.min(3600)</code> 且允许 <code>0</code>，<strong>不对称</strong>）→ ⑨ 落地。</p>
+    <p><strong>advertised_addr</strong>（<code>shard.rs:402-406</code>）：IP 取 <code>relay_advertise_ip.unwrap_or(relay_ip)</code>，端口取分配结果——1:1 NAT 只换 IP 不换端口。<strong>常量</strong>：<code>DEFAULT_LIFETIME_SECS=600</code>、<code>MAX_LIFETIME_SECS=3600</code>、<code>PERMISSION_LIFETIME_SECS=300</code>、<code>CHANNEL_LIFETIME_SECS=300</code>、<code>TCP_CONNECT_PENDING_SECS=60</code>；<code>CHANNEL_MIN=0x4000</code>、<code>CHANNEL_MAX=0x7FFF</code>、<code>CHANNEL_HEADER_LEN=4</code>。</p>
+    <div class="mermaid">
+flowchart TD
+    ALLOC["Allocate 请求"] --> S1["① transport 白名单<br/>拒绝不支持的协议"] --> S2{"② TCP-on-UDP？"} 
+    S2 -- "是" --> R442["拒绝"]
+    S2 -- "否" --> S3{"③ 重复分配？<br/>同一 5-tuple 已有"}
+    S3 -- "是" --> R437["437 Allocation Mismatch"]
+    S3 -- "否" --> S4{"④ MOBILITY 迁移？"}
+    S4 -- "歧义" --> RMOB["拒绝而非猜"]
+    S4 -- "否" --> S5{"⑤ 容量 / drain？<br/>有 alternate?"}
+    S5 -- "是（有 alternate）" --> R300["300 Try Alternate"]
+    S5 -- "是（无 alternate）" --> R508["508 Insufficient Capacity"]
+    S5 -- "否" --> S6{"⑥ 每用户配额？<br/>max_allocations_per_user"}
+    S6 -- "超" --> R486["486 或 300"]
+    S6 -- "未超" --> S7{"⑦ 端口分配<br/>PortPool pop_front"}
+    S7 -- "池空" --> R508B["508 或 300"]
+    S7 -- "有" --> S8["⑧ LIFETIME clamp(1,3600)<br/>Refresh 用 min(3600) 且允许 0（不对称）"]
+    S8 --> S9["⑨ 落地<br/>写入 allocation · advertised_addr<br/>IP=relay_advertise_ip.unwrap_or(relay_ip)"]
+    subgraph R["错误出口"]
+      R442 --> RT["错误响应"]
+      R437 --> RT
+      RMOB --> RT
+      R300 --> RT
+      R508 --> RT
+      R486 --> RT
+      R508B --> RT
+    end
+</div>
+    <p class="diag-cap">图 13.3 · Allocate 九步裁决链：transport 白名单 → 重复 → MOBILITY → 容量 → 配额 → 端口 → LIFETIME → 落地</p>
+    <div class="mermaid">
+flowchart LR
+    subgraph STARTUP["启动自检（config.rs / port_pool.rs）"]
+      CFG["配置读入<br/>本实例 min_port..=max_port"]
+      PEER["peer_relay_ranges<br/>声明其他实例的端口段"]
+      CHK{"ranges_overlap(a,b)<br/>a.0<=b.1 && b.0<=a.1"}
+      CHK -- "重叠" --> FATAL["FATAL 退出<br/>不部分生效"]
+      CHK -- "不重叠" --> OK["正常启动<br/>PortPool 预填充区间"]
+    end
+    POOL["PortPool<br/>VecDeque<u16> FIFO · O(1)<br/>pop_front 升序 · push_back 释放"]
+    OK --> POOL
+</div>
+    <p class="diag-cap">图 13.4 · 端口段启动自检：peer_relay_ranges 与本实例区间重叠即 FATAL 退出，PortPool 预填充保证 O(1) 分配</p>
+    <p><strong>PortPool</strong>（<code>port_pool.rs</code>）：<code>VecDeque&lt;u16&gt;</code> FIFO，O(1)，构造时预填充整个区间，<code>pop_front</code> 严格升序轮转，释放 <code>push_back</code> 且只接受区间内端口；<code>ranges_overlap(a,b)=a.0&lt;=b.1 &amp;&amp; b.0&lt;=a.1</code>。</p>
+    <p><strong>authorize_channel_to_peer</strong>（<code>shard.rs:943-980</code>）7 步：by_tuple→by_id→过期→channel 映射→channel 过期→<strong>仍校验 permission</strong>（两时钟独立）→带宽。<strong>authorize_client_to_peer</strong>（<code>shard.rs:586-625</code>）含"借用窗口技巧"（先 <code>get</code> 取四元组后 drop 再 <code>get_mut</code>）。</p>
+    <p><strong>SSRF 网段拦截</strong>（<code>is_peer_ip_denied</code>，<code>shard.rs:92-118</code>）：拦截 unspecified/multicast/link-local(169.254)/broadcast/fe80::/10，loopback 受开关控制（默认 false 放行本机冒烟）。</p>
+    <p><strong>relay socket 复用</strong>（<code>open_relay_socket</code> L1392-1407）：先查 <code>idle_relays</code> 复用池命中则不 <code>bind()</code>；<code>close_relay_socket</code>（L1409-1422）复用池上限 512。</p>
+    <p><strong>batch.rs</strong>：<code>MAX_BATCH_SIZE=64</code>，<code>recvmmsg(fd, msgs, cap, 0, NULL)</code> <strong>flags=0 阻塞模式</strong>，<code>WouldBlock</code>→<code>Ok(empty Vec)</code> 而非错误，<strong>长度取 <code>msg_len</code> 非 <code>iov_len</code></strong>；<code>send_batch_fd</code> 在数据面未被调用；非 Linux 走 <code>recv_from</code> 循环。</p>
+
     <!-- ==================== 9. 控制面与热更新 ==================== -->
-    <h2 id="sec-control">13. 控制面 REST API、<code>/admin</code> 控制台与内存热更新</h2>
+    <h2 id="sec-control">14. 控制面 REST API、<code>/admin</code> 控制台与内存热更新</h2>
+    <div class="mermaid">
+sequenceDiagram
+  autonumber
+  participant OP as 运维 / /admin
+  participant REST as axum /api/v1
+  participant RCG as RuntimeConfigStore
+  participant DP as 数据面 TurnEngine
+  OP->>REST: PATCH /api/v1/config/max_bps
+  REST->>RCG: 写运行期补丁（不落盘 TOML）
+  REST-->>OP: 200 · 支持单键回滚（凭证 409）
+  RCG->>DP: 每秒原子快照同步 max_bps
+  Note over DP: 作用于之后新建的 Allocation
+  OP->>REST: POST /api/v1/drain
+  REST->>DP: 翻转 drain + /readyz → 503
+  REST-->>OP: 新 Allocate → 300（已配 alternate_server）
+</div>
+<p class="diag-cap">图 14.1 · 控制面热更新：运行期补丁内存生效、每秒同步数据面，drain 联动 readyz 与 300 重定向</p>
     <p><code>RuntimeConfigStore</code> 允许在不停机情况下动态调整限速、ACL 黑白名单、UDP/TCP 转发开关，且所有运行期补丁严格<strong>不修改磁盘 TOML 文件</strong>、支持按单键一键回滚（同时对正在生效的凭证回滚返回 <code>409 Conflict</code> 防止误断在线会话）。内置 <code>/admin</code> 暗黑控制台可直接执行 ACL 管控、优雅排空与内置性能自压测（<code>/api/v1/perf/run</code>）。</p>
 
     <!-- ==================== 4+1 架构视图 ==================== -->
