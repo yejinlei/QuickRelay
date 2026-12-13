@@ -36,7 +36,7 @@ impl ComponentSpec {
     /// True if this component ships extra assets (config/web) in the tarball
     /// that must be copied next to the binary.
     fn has_assets(&self) -> bool {
-        matches!(self.bin, "quickmeet")
+        matches!(self.dir_name, "quickmeet")
     }
 }
 
@@ -389,6 +389,14 @@ mod tests {
     #[test]
     fn quickmeet_binary_is_qm_demo() {
         assert_eq!(known_component("quickmeet").unwrap().bin, "qm-demo");
+    }
+
+    #[test]
+    fn only_quickmeet_has_assets() {
+        assert!(known_component("quickmeet").unwrap().has_assets());
+        assert!(!known_component("quickrelay").unwrap().has_assets());
+        assert!(!known_component("prometheus").unwrap().has_assets());
+        assert!(!known_component("grafana").unwrap().has_assets());
     }
 
     #[test]
