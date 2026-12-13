@@ -44,7 +44,8 @@ pub fn doctor() -> Result<()> {
 /// Best-effort effective UID via `id -u` (avoids a libc dependency).
 #[cfg(unix)]
 fn get_euid() -> Option<u32> {
-    std::process::Command::new("id").arg("-u").output().ok()?.stdout.into_string().ok()?.trim().parse().ok()
+    let out = std::process::Command::new("id").arg("-u").output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// Step 1: install the QuickStack orchestrator. In practice `install.sh` places
