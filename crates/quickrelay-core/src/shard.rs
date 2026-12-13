@@ -228,6 +228,12 @@ impl AllocShard {
         self.draining
     }
 
+    /// The peer instance new allocations are redirected to when this shard is
+    /// draining or full (`300 Try Alternate`), if one is configured.
+    pub fn alternate_server(&self) -> Option<SocketAddr> {
+        self.config.alternate_server
+    }
+
     /// Get-or-create the per-user aggregate token bucket. Called on every relay
     /// byte transfer from the data plane. Cheap HashMap lookup; TokenBucket is
     /// Copy so no allocation on the hot path after creation.
@@ -1161,6 +1167,29 @@ mod tests {
             server_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3478)),
             transport: ClientTransport::Udp,
         }
+    }
+
+    #[test]
+    fn alternate_server_getter_reflects_config() {
+        let alt = "203.0.113.9:3479".parse().unwrap();
+        let shard = AllocShard::new(ShardConfig {
+            relay_port_min: 50000,
+            relay_port_max: 50010,
+            max_allocations: 10,
+            alternate_server: Some(alt),
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        assert_eq!(shard.alternate_server(), Some(alt));
+
+        let no_alt = AllocShard::new(ShardConfig {
+            relay_port_min: 50000,
+            relay_port_max: 50010,
+            max_allocations: 10,
+            ..ShardConfig::default()
+        })
+        .unwrap();
+        assert_eq!(no_alt.alternate_server(), None);
     }
 
     #[test]

@@ -457,10 +457,14 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
     let worker_count = configured_workers.max(1);
     #[cfg(not(unix))]
     let worker_count = {
+        // Deliberate platform constraint, not a bug: SO_REUSEPORT on non-Unix
+        // systems does not reliably hash a UDP 4-tuple to one socket, so
+        // splitting state across workers would let one 5-tuple land on two
+        // shards and corrupt an allocation. One engine is the safe choice.
         if cfg.server.num_workers > 1 {
-            tracing::warn!(
+            tracing::info!(
                 requested = configured_workers,
-                "multiple TURN workers are unsupported on this platform; using 1"
+                "multiple TURN workers require SO_REUSEPORT 4-tuple hashing, which is unreliable on this platform; using 1 worker"
             );
         }
         1usize
@@ -718,20 +722,58 @@ fn run_configured_mode(config_path: &str, shutdown_after: Option<u64>) -> Result
             None
         };
 
-        if let Some(secs) = shutdown_after {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
-                _ = tokio::signal::ctrl_c() => {}
+        // Graceful shutdown: wait for Ctrl+C (SIGINT) or SIGTERM. A drain
+        // window follows so in-flight media is flushed before the workers stop.
+        async fn wait_for_shutdown(shutdown_after: Option<u64>) {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // Signal stream unavailable: fall back to Ctrl+C only.
+                            return wait_ctrl_c(shutdown_after).await;
+                        }
+                    };
+                if let Some(secs) = shutdown_after {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
             }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(not(unix))]
+            {
+                wait_ctrl_c(shutdown_after).await;
+            }
         }
+        async fn wait_ctrl_c(shutdown_after: Option<u64>) {
+            if let Some(secs) = shutdown_after {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        wait_for_shutdown(shutdown_after).await;
 
-        // Graceful drain: flip /readyz to 503 and redirect new Allocate via 300 Try Alternate
+        // Graceful drain: flip /readyz to 503 and redirect new Allocate via 300 Try Alternate.
         tracing::info!("entering graceful drain before shutdown");
         metrics_reg.draining.store(true, std::sync::atomic::Ordering::Relaxed);
         control.set_draining(true);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Give in-flight media a window to flush before the workers stop. A
+        // drain has no grace period today, so relayed packets can be cut off
+        // mid-call on a restart; a short window lets ChannelData drain.
+        tokio::time::sleep(Duration::from_millis(5000)).await;
 
         control.stop();
         serve.abort();

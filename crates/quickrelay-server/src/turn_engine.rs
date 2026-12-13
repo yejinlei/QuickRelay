@@ -27,7 +27,7 @@ use quickrelay_protocol::address::MappedAddress;
 use quickrelay_protocol::attribute::{Attribute, ErrorCode};
 use quickrelay_protocol::integrity::IntegrityAlgorithm;
 use quickrelay_protocol::message::{build_response, parse};
-use quickrelay_protocol::message_type::{Class, Method};
+use quickrelay_protocol::message_type::{Class, Method, MessageType};
 use quickrelay_protocol::TransactionId;
 
 use crate::peer_tcp::{self, PeerTcpCommand, PeerTcpEvent};
@@ -833,6 +833,36 @@ impl TurnEngine {
         let txid = msg.header.transaction_id();
         match (msg.header.msg_type.method(), msg.header.msg_type.class()) {
             (Method::Binding, Class::Request) => {
+                // Graceful drain: a Binding request is an unauthenticated
+                // liveness probe, so it cannot go through the TURN
+                // challenge. When this instance is draining, answer it with
+                // the same 300 Try Alternate the TURN path sends, so a
+                // load balancer steering on Binding responses moves new
+                // clients to the alternate instance instead of learning
+                // this one is still up.
+                if self.drain.load(Ordering::Relaxed) {
+                    // STUN Binding error type: `0x0111` (BINDING_ERROR).
+                    if let Some(alt) = self.shard.alternate_server() {
+                        self.send_turn_error(
+                            MessageType::BINDING_ERROR.bits(),
+                            &txid,
+                            five_tuple,
+                            &TurnError::TryAlternate(alt),
+                            None,
+                        );
+                    } else {
+                        // No peer to hand the client to: say this instance
+                        // is unavailable rather than claim it is up.
+                        self.send_turn_error(
+                            MessageType::BINDING_ERROR.bits(),
+                            &txid,
+                            five_tuple,
+                            &TurnError::InsufficientCapacity("instance is draining"),
+                            None,
+                        );
+                    }
+                    return;
+                }
                 let attrs = [Attribute::XorMappedAddress(to_mapped(client_addr))];
                 if let Ok(wire) = build_response(0x0101, &txid, &attrs, None, false) {
                     let _ = self.send_to_client(five_tuple, &wire);
