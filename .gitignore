@@ -20,4 +20,9 @@ Thumbs.db
 coverage/
 bench-results/
 
+# 临时脚本与运行时产物
+.tmp_*
+.b1_browser/
+
+# 本地脚本、探测日志与部署密钥（含敏感凭据）
 .local/
