@@ -2,9 +2,9 @@
 //!
 //! Each accepted connection gets a reader thread and a writer thread. Frames
 //! are handed to the single `TurnEngine` thread through [`TcpBridge`]; replies
-//! flow back over a per-connection channel and are written with the 16-bit
-//! big-endian length prefix. This keeps `AllocShard` single-threaded and leaves
-//! the UDP hot path untouched.
+//! flow back over a per-connection channel and are written as bare STUN/TURN
+//! messages (RFC 8489 §6.2.2: no framing on the STUN-only well-known port).
+//! This keeps `AllocShard` single-threaded and leaves the UDP hot path untouched.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,6 +15,7 @@ use std::thread;
 use quickrelay_core::ClientTransport;
 
 use crate::turn_engine::{TcpBridge, TcpEvent};
+use crate::turn_tcp::{is_tcp_channel_data, read_frame};
 
 /// RFC 4571 framed STUN/TURN traffic (normal control connection).
 pub const CLIENT_MODE_FRAMED: u8 = 0;
@@ -105,16 +106,10 @@ fn spawn_connection(
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     ClientWriterCmd::Frame(payload) => {
-                        if payload.len() > u16::MAX as usize {
+                        // RFC 8489 §6.2.2: STUN-only connection, no framing.
+                        if writer.write_all(&payload).is_err() || writer.flush().is_err() {
                             break;
                         }
-                        let len = (payload.len() as u16).to_be_bytes();
-                        if writer.write_all(&len).is_err()
-                            || writer.write_all(&payload).is_err()
-                        {
-                            break;
-                        }
-                        let _ = writer.flush();
                     }
                     ClientWriterCmd::Raw(payload) => {
                         if writer.write_all(&payload).is_err() || writer.flush().is_err() {
@@ -161,15 +156,18 @@ fn spawn_connection(
                         }
                     },
                     _ => {
-                        let mut len_buf = [0u8; 2];
-                        if read_exact_or_eof(&mut reader, &mut len_buf).is_err() {
-                            break;
-                        }
-                        let len = u16::from_be_bytes(len_buf) as usize;
-                        let mut payload = vec![0u8; len];
-                        if reader.read_exact(&mut payload).is_err() {
-                            break;
-                        }
+                        // RFC 8489 §6.2.2: STUN/TURN messages are self-delimiting
+                        // (STUN header length field; ChannelData 4-byte header).
+                        // Read one complete frame without a length prefix.
+                        let payload = match read_frame(&mut reader) {
+                            Ok(frame) => frame,
+                            Err(e) => {
+                                if e.kind() == io::ErrorKind::UnexpectedEof {
+                                    break;
+                                }
+                                break;
+                            }
+                        };
                         let is_bind = payload.len() >= 2
                             && u16::from_be_bytes([payload[0], payload[1]]) == 0x000B;
                         if bridge
@@ -200,11 +198,6 @@ fn spawn_connection(
             });
         })
         .ok();
-}
-
-/// Returns `Ok(true)` when all bytes were read, `Err` on EOF/reset.
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
-    reader.read_exact(buf)
 }
 
 /// Load a PEM certificate chain and the first private key from disk.
@@ -311,7 +304,6 @@ pub fn spawn_tls_listener(
                                 ClientWriterCmd::Frame(payload) => {
                                     if payload.len() > u16::MAX as usize { break; }
                                     write_buf.clear();
-                                    write_buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                                     write_buf.extend_from_slice(&payload);
                                     if tls.write_all(&write_buf).await.is_err() || tls.flush().await.is_err() {
                                         break;
@@ -356,15 +348,29 @@ pub fn spawn_tls_listener(
                                 continue;
                             }
                             frame_buf.extend_from_slice(&read_buf[..n]);
-                            // Consume complete frames. Stop immediately after
+                            // Consume complete self-delimiting STUN/TURN messages
+                            // (RFC 8489 §6.2.2: no length prefix). Message size is
+                            // from the STUN header length field (octets 2..4) or
+                            // the ChannelData 4-byte header. Stop immediately after
                             // a ConnectionBind frame and wait for the verdict;
                             // any following bytes stay buffered untouched.
                             let mut consumed = 0;
-                            while frame_buf.len() - consumed >= 2 {
-                                let len = u16::from_be_bytes([frame_buf[consumed], frame_buf[consumed + 1]]) as usize;
-                                if frame_buf.len() - consumed < 2 + len { break; }
-                                let payload = frame_buf[consumed + 2..consumed + 2 + len].to_vec();
-                                consumed += 2 + len;
+                            loop {
+                                if frame_buf.len() - consumed < 4 { break; }
+                                let head = &frame_buf[consumed..consumed + 4];
+                                let is_channel_data = is_tcp_channel_data(head);
+                                let total = if is_channel_data {
+                                    let data_len = u16::from_be_bytes([head[2], head[3]]) as usize;
+                                    let padded = (data_len + 3) & !3;
+                                    4 + padded
+                                } else {
+                                    if frame_buf.len() - consumed < 20 { break; }
+                                    let msg_len = u16::from_be_bytes([head[2], head[3]]) as usize;
+                                    20 + msg_len
+                                };
+                                if frame_buf.len() - consumed < total { break; }
+                                let payload = frame_buf[consumed..consumed + total].to_vec();
+                                consumed += total;
                                 let is_bind = payload.len() >= 2
                                     && u16::from_be_bytes([payload[0], payload[1]]) == 0x000B;
                                 let bridge = bridge.clone();

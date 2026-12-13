@@ -8,17 +8,19 @@ use quickrelay_core::ShardConfig;
 use quickrelay_server::tcp_frontend::spawn_tcp_listener;
 use quickrelay_server::turn_engine::TurnEngine;
 
-fn read_framed(stream: &mut TcpStream) -> Vec<u8> {
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).unwrap();
-    let n = u16::from_be_bytes(len_buf) as usize;
-    let mut out = vec![0u8; n];
-    stream.read_exact(&mut out).unwrap();
+/// Read one complete STUN/TURN message (self-delimiting, RFC 8489 §6.2.2).
+fn read_stun_message(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = [0u8; 20];
+    stream.read_exact(&mut head).unwrap();
+    let n = u16::from_be_bytes([head[2], head[3]]) as usize;
+    let mut out = head.to_vec();
+    let mut body = vec![0u8; n];
+    stream.read_exact(&mut body).unwrap();
+    out.extend_from_slice(&body);
     out
 }
 
-fn write_framed(stream: &mut TcpStream, payload: &[u8]) {
-    stream.write_all(&(payload.len() as u16).to_be_bytes()).unwrap();
+fn write_stun(stream: &mut TcpStream, payload: &[u8]) {
     stream.write_all(payload).unwrap();
     stream.flush().unwrap();
 }
@@ -124,8 +126,8 @@ fn connect_handler_dispatches_with_complete_attributes() {
     msg0.extend_from_slice(&0u16.to_be_bytes());
     msg0.extend_from_slice(&0x2112_A442u32.to_be_bytes());
     msg0.extend_from_slice(&txid0);
-    write_framed(&mut stream, &msg0);
-    let r0 = read_framed(&mut stream);
+    write_stun(&mut stream, &msg0);
+    let r0 = read_stun_message(&mut stream);
     assert_eq!(u16::from_be_bytes([r0[0], r0[1]]), 0x0101);
 
     // Connect request 带完整属性
@@ -141,9 +143,9 @@ fn connect_handler_dispatches_with_complete_attributes() {
     let body_len = (msg.len() - 20) as u16; // STUN header = type(2)+len(2)+magic(4)+txid(12)
     msg[2] = (body_len >> 8) as u8;
     msg[3] = (body_len & 0xFF) as u8;
-    write_framed(&mut stream, &msg);
+    write_stun(&mut stream, &msg);
 
-    let resp = read_framed(&mut stream);
+    let resp = read_stun_message(&mut stream);
     let ty = u16::from_be_bytes([resp[0], resp[1]]);
     eprintln!("CONNECT RESPONSE type={:04X}", ty);
 

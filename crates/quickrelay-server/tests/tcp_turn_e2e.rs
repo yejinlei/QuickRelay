@@ -16,8 +16,19 @@ fn read_exact(stream: &mut TcpStream, n: usize) -> Vec<u8> {
     out
 }
 
+/// Read one complete STUN/TURN message (self-delimiting, RFC 8489 §6.2.2):
+/// read the 20-byte fixed header, then `length` bytes of body.
+fn read_stun_message(stream: &mut TcpStream) -> Vec<u8> {
+    let head = read_exact(stream, 20);
+    let msg_len = u16::from_be_bytes([head[2], head[3]]) as usize;
+    let mut body = read_exact(stream, msg_len);
+    let mut msg = head;
+    msg.append(&mut body);
+    msg
+}
+
 #[test]
-fn tcp_binding_and_allocate_error_use_length_prefix() {
+fn tcp_binding_and_allocate_error_bare_stun() {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let udp_addr: SocketAddr = udp.local_addr().unwrap();
     drop(udp);
@@ -50,20 +61,16 @@ fn tcp_binding_and_allocate_error_use_length_prefix() {
     let mut stream = TcpStream::connect(tcp_addr).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
-    // Binding request, length-prefixed.
+    // Binding request, bare STUN (no length prefix, RFC 8489 §6.2.2).
     let txid = [7u8; 12];
     let mut msg = Vec::new();
     msg.extend_from_slice(&0x0001u16.to_be_bytes());
     msg.extend_from_slice(&0u16.to_be_bytes());
     msg.extend_from_slice(&0x2112_A442u32.to_be_bytes());
     msg.extend_from_slice(&txid);
-    stream.write_all(&(msg.len() as u16).to_be_bytes()).unwrap();
     stream.write_all(&msg).unwrap();
 
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).unwrap();
-    let len = u16::from_be_bytes(len_buf) as usize;
-    let resp = read_exact(&mut stream, len);
+    let resp = read_stun_message(&mut stream);
     assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x0101);
     assert_eq!(&resp[8..20], &txid);
 
@@ -79,12 +86,9 @@ fn tcp_binding_and_allocate_error_use_length_prefix() {
     alloc.extend_from_slice(&0x2112_A442u32.to_be_bytes());
     alloc.extend_from_slice(&txid2);
     alloc.extend_from_slice(&body);
-    stream.write_all(&(alloc.len() as u16).to_be_bytes()).unwrap();
     stream.write_all(&alloc).unwrap();
 
-    stream.read_exact(&mut len_buf).unwrap();
-    let len = u16::from_be_bytes(len_buf) as usize;
-    let resp = read_exact(&mut stream, len);
+    let resp = read_stun_message(&mut stream);
     assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x0113);
     // ERROR-CODE attribute 0x0009: reserved(2) + class + number = 401.
     let mut code = None;

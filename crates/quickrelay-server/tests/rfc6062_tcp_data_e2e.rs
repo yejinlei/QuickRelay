@@ -41,20 +41,21 @@ fn from_mapped(m: &MappedAddress) -> SocketAddr {
     }
 }
 
+/// Write a bare STUN/TURN message (RFC 8489 §6.2.2: no length prefix).
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-    stream
-        .write_all(&(payload.len() as u16).to_be_bytes())
-        .unwrap();
     stream.write_all(payload).unwrap();
     stream.flush().unwrap();
 }
 
+/// Read one complete STUN/TURN message using its own length field (offset 2..4).
 fn read_frame(stream: &mut TcpStream) -> Vec<u8> {
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).unwrap();
-    let n = u16::from_be_bytes(len) as usize;
-    let mut out = vec![0u8; n];
-    stream.read_exact(&mut out).unwrap();
+    let mut head = [0u8; 20];
+    stream.read_exact(&mut head).unwrap();
+    let n = u16::from_be_bytes([head[2], head[3]]) as usize;
+    let mut out = head.to_vec();
+    let mut body = vec![0u8; n];
+    stream.read_exact(&mut body).unwrap();
+    out.extend_from_slice(&body);
     out
 }
 
