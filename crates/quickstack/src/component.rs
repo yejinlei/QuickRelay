@@ -66,6 +66,9 @@ fn known_component(name: &str) -> Option<&'static ComponentSpec> {
     }
 }
 
+/// All supported component names, in install order.
+pub const ALL_COMPONENTS: [&str; 4] = ["quickrelay", "quickmeet", "prometheus", "grafana"];
+
 /// Install a component into `<root>/components/<name>/<version>/bin/`.
 ///
 /// `version` may be empty, in which case the newest release is resolved
@@ -73,11 +76,28 @@ fn known_component(name: &str) -> Option<&'static ComponentSpec> {
 ///   1. `--file <local>`        — copy from disk (offline / dev).
 ///   2. `--url <url>`           — download, verify sha256 if provided.
 ///   3. built-in release source — per-component GitHub/dlfiles URL.
+///
+/// `name` may be `all`, which installs every component at its latest release
+/// (the four components have independent version tags, so a single version
+/// argument does not apply).
 pub fn install(name: &str, version: &str, file: Option<&Path>, url: Option<&str>, sha256: Option<&str>) -> Result<()> {
+    if name == "all" {
+        if file.is_some() || url.is_some() || sha256.is_some() {
+            bail!("`component install all` always fetches the latest release; --file/--url/--sha256 apply to a single component");
+        }
+        if !version.trim().is_empty() {
+            eprintln!("warning: `component install all` ignores the version argument; installing latest for each");
+        }
+        for n in ALL_COMPONENTS {
+            install(n, "", None, None, None)?;
+        }
+        return Ok(());
+    }
+
     let spec = known_component(name)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "unknown component '{name}': expected quickrelay, quickmeet, prometheus, or grafana"
+                "unknown component '{name}': expected quickrelay, quickmeet, prometheus, grafana, or all"
             )
         })?;
 
@@ -352,7 +372,7 @@ pub fn list() -> Result<()> {
         println!("no components installed under {}", comp_root.display());
         return Ok(());
     }
-    for name in ["quickrelay", "quickmeet", "prometheus", "grafana"] {
+    for name in ALL_COMPONENTS {
         let dir = comp_root.join(name);
         if !dir.is_dir() {
             continue;
@@ -384,6 +404,14 @@ mod tests {
         assert_eq!(known_component("prometheus").map(|s| s.dir_name), Some("prometheus"));
         assert_eq!(known_component("grafana").map(|s| s.dir_name), Some("grafana"));
         assert!(known_component("foo").is_none());
+    }
+
+    #[test]
+    fn all_components_covers_every_known() {
+        assert_eq!(ALL_COMPONENTS.len(), 4);
+        for n in ALL_COMPONENTS {
+            assert!(known_component(n).is_some(), "{n} should be known");
+        }
     }
 
     #[test]

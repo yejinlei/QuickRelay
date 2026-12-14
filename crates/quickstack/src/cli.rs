@@ -31,7 +31,7 @@ pub enum Command {
 pub enum ComponentCommand {
     /// Install a component binary into the versioned store.
     Install {
-        /// Component name: `quickrelay`, `quickmeet`, `prometheus`, or `grafana`.
+        /// Component name: `quickrelay`, `quickmeet`, `prometheus`, `grafana`, or `all`.
         name: String,
         /// Version tag, e.g. `v0.4.0`. Omit to install the latest release.
         #[arg(value_name = "VERSION")]
