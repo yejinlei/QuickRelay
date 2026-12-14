@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuickStack 部署工具 — QuickRelay</title>
+<style>
+  :root { --bg:#070d1a; --surface:#0f172a; --card:#162033; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --accent2:#818cf8; --ok:#22c55e; --warn:#f59e0b; --border:#1e293b; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  body { background:radial-gradient(circle at 20% 0%, #0c2340 0%, var(--bg) 55%); color:var(--text); line-height:1.7; min-height:100vh; }
+  nav { display:flex; justify-content:space-between; align-items:center; max-width:1180px; margin:0 auto; padding:20px 24px; border-bottom:1px solid var(--border); flex-wrap:wrap; gap:12px; }
+  nav a { color:var(--muted); text-decoration:none; margin-left:18px; font-size:14px; }
+  nav a:hover, nav a.active { color:var(--accent); font-weight:600; }
+  .layout { max-width:1180px; margin:0 auto; padding:32px 24px 90px; display:grid; grid-template-columns:250px 1fr; gap:36px; align-items:start; }
+  @media (max-width:960px) { .layout { grid-template-columns:1fr; } .toc { position:static !important; } }
+  .toc { position:sticky; top:20px; background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:16px; font-size:13px; max-height:calc(100vh - 40px); overflow-y:auto; }
+  .toc h4 { color:var(--accent); margin-bottom:10px; font-size:13px; text-transform:uppercase; letter-spacing:.05em; }
+  .toc a { display:block; color:var(--muted); text-decoration:none; padding:4px 0; transition:color .15s; }
+  .toc a:hover { color:var(--text); }
+  main { min-width:0; }
+  h1 { font-size:34px; margin-bottom:10px; line-height:1.3; }
+  .lead { color:var(--muted); margin-bottom:28px; font-size:16px; }
+  h2 { font-size:22px; color:var(--accent); margin:44px 0 14px; padding-bottom:8px; border-bottom:1px solid var(--border); scroll-margin-top:20px; }
+  h3 { font-size:17px; color:var(--accent2); margin:24px 0 10px; }
+  h4 { font-size:15px; color:var(--accent); font-weight:600; margin:16px 0 6px; }
+  p, li { color:#cbd5e1; margin-bottom:10px; font-size:14.5px; }
+  ul, ol { padding-left:22px; margin-bottom:14px; }
+  pre { background:#020617; border:1px solid var(--border); border-radius:10px; padding:16px; overflow:auto; margin:12px 0 20px; font-size:13px; color:#e2e8f0; line-height:1.55; }
+  code { background:#1e293b; padding:2px 6px; border-radius:4px; font-size:12.5px; color:#f8fafc; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+  pre code { background:none; padding:0; color:#e2e8f0; }
+  table { width:100%; border-collapse:collapse; margin:14px 0 24px; font-size:13.5px; }
+  th, td { border:1px solid var(--border); padding:9px 11px; text-align:left; vertical-align:top; }
+  th { background:var(--card); color:var(--accent); font-weight:600; white-space:nowrap; }
+  tr:nth-child(even) td { background:rgba(15,23,42,.45); }
+  .tag { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; margin-right:8px; font-weight:600; }
+  .tag.ok { background:rgba(34,197,94,.15); color:var(--ok); }
+  .tag.warn { background:rgba(245,158,11,.15); color:var(--warn); }
+  .tag.info { background:rgba(56,189,248,.15); color:var(--accent); }
+  .tip { background:rgba(56,189,248,.08); border-left:3px solid var(--accent); padding:12px 16px; border-radius:6px; margin:16px 0; font-size:13.5px; }
+  .warn-box { background:rgba(245,158,11,.08); border-left:3px solid var(--warn); padding:12px 16px; border-radius:6px; margin:16px 0; font-size:13.5px; }
+  .ok-box { background:rgba(34,197,94,.08); border-left:3px solid var(--ok); padding:12px 16px; border-radius:6px; margin:16px 0; font-size:13.5px; }
+  a { color:var(--accent); }
+  .steps { display:grid; gap:16px; margin-top:16px; }
+  .step { background:var(--surface); border:1px solid var(--border); border-radius:14px; padding:20px 22px; }
+  .step h3 { margin:0 0 8px; color:var(--accent); }
+  footer { text-align:center; padding:28px 24px; border-top:1px solid var(--border); color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="index.html" style="margin-left:0;font-weight:800;color:#38bdf8;font-size:18px;">QuickRelay</a>
+  <div>
+    <a href="index.html">主页</a>
+    <a href="demo.html">测试 Demo</a>
+    <a href="wireguard.html">WireGuard 指南</a>
+    <a class="active" href="deploy.html">部署工具</a>
+    <a href="user-manual.html">用户手册</a>
+    <a href="architecture-manual.html">架构手册</a>
+  </div>
+</nav>
+
+<div class="layout">
+  <aside class="toc">
+    <h4>部署工具目录</h4>
+    <a href="#sec-intro">1. 什么是 QuickStack</a>
+    <a href="#sec-req">2. 前置条件与系统要求</a>
+    <a href="#sec-step1">3. 安装编排器（Step 1）</a>
+    <a href="#sec-step2a">4. 安装组件（Step 2a）</a>
+    <a href="#sec-step2b">5. 部署集群（Step 2b）</a>
+    <a href="#sec-obs">6. 可观测栈（Prometheus + Grafana）</a>
+    <a href="#sec-commands">7. 命令速查表</a>
+    <a href="#sec-layout">8. 目录布局（目标机）</a>
+    <a href="#sec-faq">9. 常见问题</a>
+  </aside>
+
+  <main>
+    <h1>QuickStack 部署工具</h1>
+    <p class="lead">仿 TiUP 的两步一键安装编排器，一条命令装齐 TURN + 信令 + 可观测栈，免版本号永远装最新版，幂等部署 + 自动配置 + 健康检查闭环。</p>
+
+    <!-- ═══════════ 1. 什么是 QuickStack ═══════════ -->
+    <h2 id="sec-intro">1. 什么是 QuickStack</h2>
+    <p><strong>QuickStack</strong> 是 QuickRelay 项目自带的<strong>两步一键安装编排器</strong>，用 Rust 写成单一二进制。它把 QuickRelay（TURN/STUN 数据面）、QuickMeet（WebRTC 信令/SFU）、Prometheus 与 Grafana（可观测栈）的<strong>预编译二进制</strong>拉下来、按拓扑渲染配置、生成 systemd 单元并启动，全程无需手工编译。</p>
+
+    <div class="tip">
+      <strong>与业务 crate 解耦</strong>：QuickStack <strong>不链接</strong> QuickRelay / QuickMeet 的 crate，只编排它们的预编译二进制，因此与两个组件仓库保持独立，升级互不影响。
+    </div>
+
+    <h3>两步安装流程</h3>
+    <div class="steps">
+      <div class="step">
+        <h3>Step 1 — 安装编排器本身</h3>
+        <p>一条 curl 管道命令，<strong>无需记版本号</strong>，永远解析并安装最新 release（含 sha256 校验）。装完 <code>quickstack doctor</code> 自检环境。</p>
+      </div>
+      <div class="step">
+        <h3>Step 2a — 安装组件</h3>
+        <p><code>quickstack component install</code> 把四个组件二进制装进版本化存储（<code>all</code> 一次装齐，免版本号自动解析最新版）。</p>
+      </div>
+      <div class="step">
+        <h3>Step 2b — 部署集群</h3>
+        <p><code>quickstack cluster deploy</code> 按拓扑渲染配置、写 systemd、启动并健康检查。</p>
+      </div>
+    </div>
+
+    <!-- ═══════════ 2. 前置条件 ═══════════ -->
+    <h2 id="sec-req">2. 前置条件与系统要求</h2>
+    <table>
+      <thead><tr><th>项</th><th>要求</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>操作系统</td><td>Linux（x86_64）</td><td>quickstack 面向 Linux 目标机；组件二进制为 Linux ELF</td></tr>
+        <tr><td>权限</td><td><code>root</code></td><td>需写 <code>/opt/quickstack</code>、<code>/etc/systemd/system</code> 并执行 systemctl</td></tr>
+        <tr><td>网络</td><td>可访问 GitHub / dl.grafana.com</td><td>组件二进制从各发布源下载</td></tr>
+        <tr><td>工具</td><td><code>curl</code></td><td><code>doctor</code> 会检查 curl / root / systemd / 单元目录</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ═══════════ 3. Step 1 ═══════════ -->
+    <h2 id="sec-step1">3. 安装编排器本身（Step 1）</h2>
+    <p>在目标 Linux 机器上执行（需 root、已装 curl）：</p>
+    <pre><code>curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh | sh</code></pre>
+    <p>安装过程：<strong>[1/3] 下载 quickstack 二进制 → [2/3] 校验 sha256 → [3/3] 注册 systemd 服务</strong>。装完自检：</p>
+    <pre><code>quickstack doctor
+# 输出 curl / root / systemd / unit dir 是否 ok，全绿才能 deploy</code></pre>
+
+    <div class="warn-box">
+      <strong>常见命令错误</strong>：如果写成 <code>`https://...install.sh` | sh</code>（把 URL 用<strong>反引号</strong>包起来），shell 会把 URL 当成<strong>命令名</strong>，报 <code>-bash: `https://...`: No such file or directory</code>。正确写法必须是 <code>curl -fsSL &lt;url&gt; | sh</code>。
+    </div>
+
+    <h3>锁定编排器版本</h3>
+    <p>默认装 latest；若想固定某个版本，用环境变量：</p>
+    <pre><code>QUICKSTACK_VERSION=v0.4.0 sh -c "$(curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh)"</code></pre>
+
+    <!-- ═══════════ 4. Step 2a ═══════════ -->
+    <h2 id="sec-step2a">4. 安装组件（Step 2a）</h2>
+    <p>安装到版本化存储 <code>&lt;root&gt;/components/&lt;name&gt;/&lt;version&gt;/bin/</code>。<strong>省略版本号 = 装最新版</strong>（每个组件各自从自己的发布源取 latest）：</p>
+    <pre><code># 一次装齐全部四个组件（各取最新版）
+quickstack component install all
+
+# 或逐个安装
+quickstack component install quickrelay
+quickstack component install quickmeet
+quickstack component install prometheus
+quickstack component install grafana</code></pre>
+
+    <h3>锁定特定版本</h3>
+    <pre><code>quickstack component install quickrelay v0.4.0
+quickstack component install prometheus v2.55.1
+quickstack component install grafana    v11.3.0</code></pre>
+
+    <h3>手动指定来源（开发 / 离线）</h3>
+    <pre><code># 从本地 tarball 安装
+quickstack component install quickrelay --file ./quickrelay.tar.gz
+
+# 从任意 URL 下载并校验 sha256
+quickstack component install quickrelay \
+  --url https://mirror.example.com/quickrelay-v0.4.0-x86_64-unknown-linux-gnu.tar.gz \
+  --sha256 abcdef1234...</code></pre>
+
+    <h3>各组件发布源与二进制名</h3>
+    <table>
+      <thead><tr><th>组件</th><th>用途</th><th>latest 解析来源</th><th>默认下载 URL</th><th>tarball 内二进制</th></tr></thead>
+      <tbody>
+        <tr><td><code>quickrelay</code></td><td>TURN / STUN 数据面</td><td>GitHub <code>yejinlei/QuickRelay</code></td><td><code>github.com/yejinlei/QuickRelay/releases/download/&lt;ver&gt;/quickrelay-&lt;ver&gt;-x86_64-unknown-linux-gnu.tar.gz</code></td><td><code>quickrelay</code></td></tr>
+        <tr><td><code>quickmeet</code></td><td>WebRTC 信令 / SFU</td><td>GitHub <code>yejinlei/QuickMeet</code></td><td><code>github.com/yejinlei/QuickMeet/releases/download/&lt;ver&gt;/quickmeet-&lt;ver&gt;-x86_64-unknown-linux-gnu.tar.gz</code></td><td><code>qm-demo</code>（含 <code>web/</code>+<code>config/</code> 资产）</td></tr>
+        <tr><td><code>prometheus</code></td><td>指标抓取</td><td>GitHub <code>prometheus/prometheus</code></td><td><code>github.com/prometheus/prometheus/releases/download/&lt;ver&gt;/prometheus-&lt;ver&gt;.linux-amd64.tar.gz</code></td><td><code>prometheus</code></td></tr>
+        <tr><td><code>grafana</code></td><td>可视化</td><td>grafana.com stable 通道</td><td><code>dl.grafana.com/oss/release/grafana-&lt;ver&gt;.linux-amd64.tar.gz</code></td><td><code>grafana</code></td></tr>
+      </tbody>
+    </table>
+
+    <div class="tip">
+      <strong>纯 Rust 解压</strong>：quickstack 用 flate2 + tar 直接从 gzip tarball 抽出二进制，<strong>无需系统 <code>tar</code></strong>。prometheus / grafana 官方二进制都是单文件，与两个业务组件一样装入 <code>bin/</code>。
+    </div>
+
+    <!-- ═══════════ 5. Step 2b ═══════════ -->
+    <h2 id="sec-step2b">5. 部署集群（Step 2b）</h2>
+    <p>写一份拓扑 TOML，然后 <code>deploy</code> 渲染配置、写 systemd 单元、启动并健康检查。先用 <code>--dry-run</code> 预览：</p>
+    <pre><code>quickstack cluster deploy -f topology.toml --dry-run   # 只渲染不启动
+quickstack cluster deploy -f topology.toml             # 正式部署</code></pre>
+
+    <h3>拓扑示例</h3>
+    <pre><code># topology.example.toml
+name = "prod-cluster"
+
+[[nodes]]
+hostname = "turn-1.internal"
+roles    = ["quickrelay", "quickmeet", "prometheus", "grafana"]
+# 同主机多实例可用端口覆盖（双实例集群）
+# port_overrides = { quickrelay = 3478 }
+
+[[nodes]]
+hostname = "turn-2.internal"
+roles    = ["quickrelay"]
+peer_relay_ranges = ["49152-52000"]   # 告诉本实例同伴的端口段，避免冲突自检</code></pre>
+
+    <h3>健康检查闭环</h3>
+    <p><code>deploy</code> 启动每个 unit 后轮询对应探针，全绿（HTTP 200）才算该角色健康；30 秒超时记为未健康但部署继续（日志提示）：</p>
+    <table>
+      <thead><tr><th>组件</th><th>健康探针</th></tr></thead>
+      <tbody>
+        <tr><td>QuickRelay</td><td><code>GET /readyz</code>（REST bind，进程内探针）</td></tr>
+        <tr><td>QuickMeet</td><td><code>GET /healthz</code>（HTTP 网关）</td></tr>
+        <tr><td>Prometheus</td><td><code>GET /-/healthy</code></td></tr>
+        <tr><td>Grafana</td><td><code>GET /api/health</code></td></tr>
+      </tbody>
+    </table>
+
+    <h3>幂等状态机</h3>
+    <p>所有已部署记录落在 <code>~/.quickstack/cluster/&lt;name&gt;/state.json</code>。重复执行 <code>deploy</code> 只做差量补齐（不重建已有单元），<code>destroy</code> 精确移除。</p>
+
+    <!-- ═══════════ 6. 可观测栈 ═══════════ -->
+    <h2 id="sec-obs">6. 可观测栈（Prometheus + Grafana）</h2>
+    <p>Prometheus / Grafana 是<strong>可观测角色，均可选</strong>：不写进拓扑的 <code>roles</code> 就只部署数据面。QuickStack 自动完成：</p>
+    <ul>
+      <li><strong>Prometheus</strong>：生成单文件 <code>prometheus.yml</code>，自动把每个 quickrelay 节点的 <code>[metrics] bind</code> 作为抓取目标（也可用 <code>quickrelay_targets</code> 显式覆盖）；TSDB 落在 <code>storage_path</code>（默认 <code>/var/lib/quickstack/prometheus</code>，在 systemd <code>ReadWritePaths</code> 内）</li>
+      <li><strong>Grafana</strong>：生成 <code>defaults.ini</code> + <code>provisioning/</code>（datasource + dashboard 供给器），并把随包内嵌的 <code>quickrelay-dashboard.json</code>（15 面板）落到 <code>dashboards/</code></li>
+    </ul>
+    <div class="warn-box">
+      <strong>单例约束</strong>：每个可观测角色至多出现在一个节点上（其配置是主机级单文件）。Prometheus 与 Grafana 可分置不同节点。
+    </div>
+    <div class="tip">
+      <strong>Grafana 静态资源</strong>：Grafana 的 web 前端资源（<code>public/</code>）不在 quickstack 内 —— 由官方 tarball 的 <code>grafana</code> 二进制提供。用 <code>component install grafana</code> 装官方二进制即可正常启动。
+    </div>
+
+    <!-- ═══════════ 7. 命令速查 ═══════════ -->
+    <h2 id="sec-commands">7. 命令速查表</h2>
+    <table>
+      <thead><tr><th>命令</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td><code>quickstack doctor</code></td><td>检查依赖（curl / root / systemd / 单元目录）</td></tr>
+        <tr><td><code>quickstack install</code></td><td>确认编排器自身安装位置（一般由 install.sh 完成）</td></tr>
+        <tr><td><code>quickstack component install &lt;name&gt; [&lt;ver&gt;] [--file|--url|--sha256]</code></td><td>安装组件到版本化存储（省略版本 = 最新；<code>all</code> 装全部）</td></tr>
+        <tr><td><code>quickstack component list</code></td><td>列出已安装组件版本</td></tr>
+        <tr><td><code>quickstack cluster deploy -f &lt;topology.toml&gt; [--dry-run]</code></td><td>渲染配置 + systemd 并启动集群</td></tr>
+        <tr><td><code>quickstack cluster status [name]</code></td><td>查看集群状态（幂等记录）</td></tr>
+        <tr><td><code>quickstack cluster destroy [name]</code></td><td>停止、移除单元与状态</td></tr>
+      </tbody>
+    </table>
+
+    <!-- ═══════════ 8. 目录布局 ═══════════ -->
+    <h2 id="sec-layout">8. 目录布局（目标机）</h2>
+    <pre><code>/opt/quickstack/
+  components/&lt;name&gt;/&lt;version&gt;/bin/&lt;binary&gt;   # 组件二进制（版本化存储）
+  current/&lt;name&gt;                              # 软链到当前版本
+/opt/quickrelay/etc/config.toml              # QuickRelay 配置（单文件）
+/opt/quickmeet/etc/default.toml + local.json # QuickMeet 配置（目录）
+/opt/quickstack/etc/prometheus.yml           # Prometheus 抓取配置
+/opt/grafana/etc/defaults.ini                # Grafana 主配置
+/opt/grafana/etc/provisioning/               # datasource + dashboard 供给器
+/opt/grafana/etc/dashboards/                 # quickrelay-dashboard.json
+/etc/systemd/system/quickstack-&lt;cluster&gt;-&lt;node&gt;-&lt;role&gt;.service
+~/.quickstack/cluster/&lt;name&gt;/state.json      # 状态机（幂等）</code></pre>
+
+    <!-- ═══════════ 9. FAQ ═══════════ -->
+    <h2 id="sec-faq">9. 常见问题</h2>
+
+    <h4>Q：为什么 <code>component install</code> 不带版本号也能装到最新？</h4>
+    <p>A：每个组件有独立的 latest 解析逻辑 —— GitHub 组件调 <code>api.github.com/repos/&lt;repo&gt;/releases/latest</code> 取 <code>tag_name</code>；grafana 调 <code>grafana.com/api/grafana/versions/stable</code> 取 <code>version</code>。因此 <code>install all</code> 会为四个组件各自解析最新版，互不影响。</p>
+
+    <h4>Q：<code>component install all</code> 能搭配版本号或 --file 吗？</h4>
+    <p>A：不能。四个组件版本号独立，<code>all</code> 恒装各组件最新版；带 <code>--file/--url/--sha256</code> 会直接报错，因为它们只对单个组件有意义。</p>
+
+    <h4>Q：网络受限（比如只有内网镜像）怎么装？</h4>
+    <p>A：用 <code>--url</code> 指向内网镜像 + <code>--sha256</code> 校验；或下载 tarball 到本机后用 <code>--file</code>。这样完全绕开外网。</p>
+
+    <h4>Q：<code>doctor</code> 全绿了，但 <code>deploy</code> 显示某角色未健康？</h4>
+    <p>A：健康探针 30 秒超时记为未健康但部署继续。检查该组件日志（<code>journalctl -u quickstack-&lt;cluster&gt;-&lt;node&gt;-&lt;role&gt;</code>），常见原因是端口被占、配置里 bind 地址不对、或防火墙未放行探针端口。</p>
+
+    <h4>Q：Grafana 启动报找不到 web 静态资源？</h4>
+    <p>A：Grafana 的前端资源随官方 tarball 提供，不在 quickstack 内。用 <code>component install grafana</code> 装官方二进制，或 <code>--file</code> 指向完整解压目录。</p>
+  </main>
+</div>
+
+<footer>QuickRelay · QuickStack 部署工具 · MIT License</footer>
+</body>
+</html>
