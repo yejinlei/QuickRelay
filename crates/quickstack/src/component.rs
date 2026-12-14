@@ -273,7 +273,11 @@ fn parse_json_field(body: &str, field: &str) -> Option<String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(120)).build();
+    // Large component tarballs (grafana ~500 MB) over slow links need a
+    // generous overall timeout; 120s can be exceeded on congested CDNs.
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(600))
+        .build();
     let resp = agent
         .get(url)
         .call()
