@@ -14,6 +14,8 @@ Step 2a 安装组件二进制（不写版本号 = 装最新版）
                                 quickstack component install quickmeet
                                 quickstack component install prometheus
                                 quickstack component install grafana
+                                # 一次装齐全部四个组件（各自取最新版）：
+                                quickstack component install all
                                 # 锁特定版本：
                                 quickstack component install quickrelay v0.4.0
 Step 2b 部署集群（拓扑+配置+systemd）  quickstack cluster deploy -f topology.toml
@@ -34,7 +36,7 @@ QuickStack **不链接** QuickRelay/QuickMeet 的 crate，只编排它们的预�
 |---|---|
 | `quickstack doctor` | 检查依赖（curl / root / systemd / 单元目录） |
 | `quickstack install` | 确认编排器自身安装位置（Step 1，一般由 install.sh 完成） |
-| `quickstack component install <name> [<version>] [--file \| --url \| --sha256]` | 安装组件到版本化存储（省略版本号 = 装最新版） |
+| `quickstack component install <name> [<version>] [--file \| --url \| --sha256]` | 安装组件到版本化存储（省略版本号 = 装最新版；`name = all` 一次装齐全部组件，各取最新版） |
 | `quickstack component list` | 列出已安装组件版本 |
 | `quickstack cluster deploy -f topology.toml [--dry-run]` | 渲染配置+systemd 并启动集群 |
 | `quickstack cluster status [name]` | 查看集群状态（幂等记录） |
@@ -59,7 +61,8 @@ QuickStack **不链接** QuickRelay/QuickMeet 的 crate，只编排它们的预�
 ## 组件模型
 
 `component install` 支持 `quickrelay`、`quickmeet`、`prometheus`、`grafana` 四个组件，
-**省略版本号即自动解析最新版**（每个组件从自己的发布源取 latest）。按顺序解析来源：
+**省略版本号即自动解析最新版**（每个组件从自己的发布源取 latest）。`component install all`
+一次装齐全部四个组件（各取最新版）。按顺序解析来源：
 1. `--file <local>` — 本地拷贝（开发/离线）
 2. `--url <url>` — 下载 + 可选 `--sha256` 校验
 3. 内置默认源 — 按组件特化（见下）
