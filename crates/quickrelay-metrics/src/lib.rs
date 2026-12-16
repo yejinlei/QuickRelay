@@ -796,54 +796,96 @@ async fn post_credentials(
         return (StatusCode::NOT_IMPLEMENTED, "credential minting disabled\n".to_owned());
     };
 
-    // Body: JSON `{"username": "alice", "ttl": 300}` — `username` is the
-    // *user* portion (expiry is prepended by us); `ttl` defaults to 300 s
-    // (the coturn default) and is clamped to a sane range.
-    //
-    // Parsed by hand to avoid a serde_json / derive dependency on this
-    // crate: we only need two optional string fields.
-    let (user, ttl) = parse_cred_request(&body);
+    let (user, ttl) = match parse_cred_request(&body) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, format!("{msg}\n")),
+    };
     let user = if user.is_empty() { "anonymous" } else { &user };
     let ttl = ttl.clamp(30, 86_400);
     let expiry = unix_now().saturating_add(ttl);
     let username = format!("{expiry}:{user}");
     let password = quickrelay_auth::ephemeral_password(&username, secret.as_bytes());
     let realm = st.rest_config.realm.as_deref().unwrap_or("");
+    let esc_user = json_escape(&username);
+    let esc_pass = json_escape(&password);
+    let esc_realm = json_escape(realm);
     (
         StatusCode::OK,
         format!(
-            "{{\"username\":\"{username}\",\"password\":\"{password}\",\"realm\":\"{realm}\",\"ttl\":{ttl}}}\n"
+            "{{\"username\":\"{esc_user}\",\"password\":\"{esc_pass}\",\"realm\":\"{esc_realm}\",\"ttl\":{ttl}}}\n"
         ),
     )
 }
 
-/// Extract `username` and `ttl` from a JSON-ish credential request body.
-/// Returns `(username, ttl)`; an unparseable body yields `("", 300)` so the
-/// handler falls back to anonymous with the default TTL rather than 4xx-ing
-/// on minor formatting variance.
-fn parse_cred_request(body: &str) -> (String, u64) {
+/// Minimal JSON string escaper (zero extra crate dependencies).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Strictly parse `{"username": "...", "ttl": N}` (empty body defaults to anonymous + 300s).
+/// Rejects malformed JSON, invalid username characters (quotes, control chars, colons, length > 128),
+/// or non-integer TTL with an explicit 400 error message.
+fn parse_cred_request(body: &str) -> Result<(String, u64), &'static str> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok((String::new(), 300));
+    }
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("invalid json object");
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok((String::new(), 300));
+    }
     let mut user = String::new();
     let mut ttl: u64 = 300;
-    // Strip whitespace and outer braces, then split on commas.
-    let trimmed = body.trim().trim_start_matches('{').trim_end_matches('}');
-    for part in trimmed.split(',') {
+    for part in inner.split(',') {
         let part = part.trim();
-        let Some((key, raw_val)) = part.split_once(':') else {
-            continue;
-        };
-        let key = key.trim().trim_matches('"');
-        let val = raw_val.trim().trim_matches('"');
+        let (raw_key, raw_val) = part.split_once(':').ok_or("invalid json key-value pair")?;
+        let key_s = raw_key.trim();
+        if !(key_s.starts_with('"') && key_s.ends_with('"') && key_s.len() >= 2) {
+            return Err("json key must be a quoted string");
+        }
+        let key = &key_s[1..key_s.len() - 1];
+        let val_s = raw_val.trim();
         match key {
-            "username" => user = val.to_owned(),
-            "ttl" => {
-                if let Ok(t) = val.parse() {
-                    ttl = t;
+            "username" => {
+                if !(val_s.starts_with('"') && val_s.ends_with('"') && val_s.len() >= 2) {
+                    return Err("username must be a quoted string");
                 }
+                let u = &val_s[1..val_s.len() - 1];
+                if u.len() > 128
+                    || !u
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+                {
+                    return Err("username contains invalid characters or exceeds 128 bytes");
+                }
+                user = u.to_owned();
+            }
+            "ttl" => {
+                let t = val_s
+                    .trim_matches('"')
+                    .parse::<u64>()
+                    .map_err(|_| "ttl must be an unsigned integer")?;
+                ttl = t;
             }
             _ => {}
         }
     }
-    (user, ttl)
+    Ok((user, ttl))
 }
 
 fn unix_now() -> u64 {
@@ -1022,16 +1064,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_cred_request_extracts_fields() {
-        let (u, t) = parse_cred_request(r#"{"username": "carol", "ttl": 120}"#);
+    fn parse_cred_request_extracts_fields_and_rejects_malformed() {
+        let (u, t) = parse_cred_request(r#"{"username": "carol", "ttl": 120}"#).unwrap();
         assert_eq!(u, "carol");
         assert_eq!(t, 120);
-        let (u, t) = parse_cred_request(r#"{"username":"dave"}"#);
+        let (u, t) = parse_cred_request(r#"{"username":"dave"}"#).unwrap();
         assert_eq!(u, "dave");
         assert_eq!(t, 300, "default ttl");
-        let (u, t) = parse_cred_request("garbage");
+        let (u, t) = parse_cred_request("").unwrap();
         assert_eq!(u, "");
         assert_eq!(t, 300);
+        assert!(parse_cred_request("garbage").is_err(), "malformed json must error");
+        assert!(
+            parse_cred_request(r#"{"username":"bad\"inject","ttl":60}"#).is_err(),
+            "quotes in username must be rejected"
+        );
+        assert!(
+            parse_cred_request(r#"{"username":"a:b","ttl":60}"#).is_err(),
+            "colons in username must be rejected"
+        );
+        assert!(
+            parse_cred_request(r#"{"username":"alice","ttl":"not-a-num"}"#).is_err(),
+            "non-numeric ttl must be rejected"
+        );
     }
 
     #[tokio::test]
