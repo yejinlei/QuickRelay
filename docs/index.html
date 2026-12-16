@@ -38,8 +38,12 @@
   .feat { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:20px; }
   .feat h4 { font-size:16px; margin-bottom:6px; color:var(--text); }
   .feat p { font-size:13px; color:var(--muted); }
+  .topo-card { background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:24px; overflow:auto; }
+  .topo-card .mermaid { display:flex; justify-content:center; min-height:220px; }
   footer { text-align:center; padding:28px 24px; border-top:1px solid var(--border); color:var(--muted); font-size:13px; }
 </style>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>document.addEventListener('DOMContentLoaded', () => { if (window.mermaid) mermaid.initialize({ startOnLoad: true, theme: 'dark', securityLevel: 'loose', themeVariables: { primaryColor: '#162033', primaryBorderColor: '#38bdf8', primaryTextColor: '#f1f5f9', lineColor: '#64748b', secondaryColor: '#0f172a', tertiaryColor: '#070d1a' } }); });</script>
 </head>
 <body>
 <nav>
@@ -128,6 +132,49 @@
     <div class="feat">
       <h4>4. 一键部署编排 · <a href="deploy.html" style="color:#38bdf8;text-decoration:none;">QuickStack →</a></h4>
       <p>仿 TiUP 两步一键安装，自动拉取 <code>quickrelay</code> / <code>quickmeet</code> / <code>quickmedia</code> + Prometheus/Grafana 可观测栈。</p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <h2>全栈组件部署拓扑</h2>
+  <div class="topo-card">
+    <div class="mermaid">
+flowchart LR
+  subgraph Clients["多端接入"]
+    Web["Web 会议室 / 浏览器"]
+    Mob["Tauri / Flutter / 原生端"]
+    WG["WireGuard (wg-turn-proxy)"]
+  end
+
+  subgraph Edge["QuickRelay 穿透层 (Share-Nothing 多实例)"]
+    QR1["QuickRelay #1\nUDP/TCP 3478 · TLS 5349\nrelay-range 49152-57000"]
+    QR2["QuickRelay #2\nUDP/TCP 3479\nrelay-range 57001-65535"]
+    QR1 -. "满载/排空 300 Try Alternate" .-> QR2
+  end
+
+  subgraph Meet["QuickMeet 实时会议层"]
+    Sig["qm-signaling\nHTTP 8081 · WS/WSS 8082\nICE 网关 8083 · /metrics"]
+    SFU["qm-sfu / McuEngine\nSFU 转发 · FFmpeg xstack 混流\nNATS 分布式集群"]
+    Sig <--> SFU
+  end
+
+  subgraph Media["QuickMedia 流媒体分发层"]
+    QM["quickmedia\n多协议直播分发 · qmconsole · qmwasm"]
+  end
+
+  subgraph Ops["QuickStack 编排与可观测栈"]
+    QS["QuickStack CLI\n一键安装 · systemd · 健康闭环"]
+    Prom["Prometheus + Grafana\n15 面板大盘 · /metrics"]
+  end
+
+  Web & Mob -- "STUN/TURN 中继 (ChannelData)" --> QR1
+  WG -- "UDP over TURN" --> QR1
+  Web & Mob -- "WSS/JWT 信令 + Ephemeral 凭证" --> Sig
+  QR1 & QR2 -- "RTP/DTLS 媒体直连/中继" --> SFU
+  SFU -. "MCU 旁路直播推流" .-> QM
+  Prom -. "抓取 /metrics & /readyz" .-> QR1 & QR2 & Sig
+  QS -. "编排部署" .-> QR1 & Sig & QM & Prom
     </div>
   </div>
 </section>
