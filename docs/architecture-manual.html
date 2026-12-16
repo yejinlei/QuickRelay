@@ -671,7 +671,7 @@ flowchart LR
       <li><code>sweep_expired()</code>（最小堆过期回收）</li>
       <li><code>sweep_pending_tcp()</code></li>
       <li><code>population_counts()</code>（gauges 快照）</li>
-      <li><code>user_bytes_snapshot()</code> —— <strong>全循环唯一堆分配 + 锁</strong>（<code>Mutex&lt;HashMap&gt;</code> 同步到指标）</li>
+      <li><code>user_bytes_snapshot()</code> —— <strong>O(1) 增量维护</strong>：<code>note_relayed()</code> 与 <code>remove_allocation()</code> 实时更新 <code>AllocShard::user_bytes</code>，tick 仅做 O(活跃用户数) 轻量快照同步到指标，彻底消除 O(N) 全量 Allocation 扫描</li>
     </ol>
     <p>method 分支顺序（<code>handle_client_payload</code>）：Binding（不认证不带 integrity）→ Send → Allocate → Refresh → CreatePermission → ChannelBind → Connect（<strong>异步</strong>：<code>pending_connect_tx</code> 挂起，待 peer TCP <code>Connected</code> 事件才回 0x010A；失败回 447）→ ConnectionBind（三态裁决 <code>CLIENT_MODE_FRAMED=0</code>/<code>RAW=1</code>/<code>BIND_REJECTED=2</code>）→ 未知方法静默丢弃。</p>
     <div class="mermaid">
@@ -916,7 +916,7 @@ flowchart LR
         <tr><td><code>rest.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>false</code>) / <code>127.0.0.1:8081</code></td><td>控制面管理 REST API 与 <code>/admin</code> 控制台开关（默认仅监听本机回环）。</td></tr>
         <tr><td><code>rest.bearer_token</code> / <code>hmac_secret</code></td><td><code>Option&lt;String&gt;</code></td><td>控制面 Bearer Token 与 HMAC-SHA256 双鉴权密钥（<code>rest.enabled = true</code> 时至少配置其一，否则拒绝启动）。</td></tr>
         <tr><td><code>rest.hmac_max_skew_secs</code></td><td><code>u64</code> / <code>30</code></td><td>HMAC 请求时间戳允许的最大时钟偏移秒数，防重放攻击。</td></tr>
-        <tr><td><code>rest.ephemeral_secret</code></td><td><code>Option&lt;String&gt;</code> / <code>None</code></td><td>签发临时 TURN 凭证（<code>POST /api/v1/credentials</code>）的共享密钥；<strong>缺省时回退用 <code>auth.static_auth_secret</code></strong>，使二者只需配一处。</td></tr>
+        <tr><td><code>rest.ephemeral_secret</code></td><td><code>Option&lt;String&gt;</code> / <code>None</code></td><td>签发临时 TURN 凭证（<code>POST /api/v1/credentials</code>，严格 JSON 解析与字符白名单校验，非法输入返回 <code>400</code>，响应自动 JSON 转义）的共享密钥；<strong>缺省时回退用 <code>auth.static_auth_secret</code></strong>，使二者只需配一处。</td></tr>
         <tr><td><code>rest.realm</code></td><td><code>Option&lt;String&gt;</code> / <code>None</code></td><td>签发凭证中 <code>REALM</code> 属性回显给客户端的认证域；<strong>缺省时回退用 <code>auth.realm</code></strong>，多租户可在此指定独立 realm。</td></tr>
         <tr><td><code>metrics.enabled</code> / <code>bind_addr</code></td><td><code>bool</code> (<code>true</code>) / <code>127.0.0.1:9090</code></td><td>Prometheus <code>/metrics</code>、<code>/healthz</code>、<code>/readyz</code> 暴露地址。</td></tr>
       </tbody>
