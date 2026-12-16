@@ -228,7 +228,9 @@ fn default_source(spec: &ComponentSpec, version: &str) -> Result<(String, Option
             _ => version.to_string(),
         };
         let asset = match spec.dir_name {
-            "quickrelay" | "quickmeet" => format!("{}-{}-{}.tar.gz", spec.dir_name, file_ver, tgt),
+            "quickrelay" | "quickmeet" | "quickmedia" => {
+                format!("{}-{}-{}.tar.gz", spec.dir_name, file_ver, tgt)
+            }
             "prometheus" => format!("prometheus-{}.linux-amd64.tar.gz", file_ver),
             _ => format!("{}-{}.linux-amd64.tar.gz", spec.dir_name, file_ver),
         };
