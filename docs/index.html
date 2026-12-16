@@ -50,6 +50,8 @@
     <a href="deploy.html">部署工具</a>
     <a href="user-manual.html">用户手册</a>
     <a href="architecture-manual.html">架构手册</a>
+    <a href="https://yejinlei.github.io/QuickMeet/" target="_blank" style="color:#34d399;">QuickMeet ↗</a>
+    <a href="https://yejinlei.github.io/QuickMedia/" target="_blank" style="color:#a78bfa;">QuickMedia ↗</a>
     <a href="https://github.com/yejinlei/QuickRelay" target="_blank">GitHub</a>
   </div>
 </nav>
@@ -106,6 +108,39 @@
       <span class="go">进入架构手册 →</span>
     </a>
   </div>
+</section>
+
+<section class="section">
+  <h2>全栈实时音视频生态协同</h2>
+  <div class="features">
+    <div class="feat">
+      <h4>1. 网络穿透层 · QuickRelay (本仓)</h4>
+      <p>纯 Rust STUN/TURN (UDP/TCP/TLS + RFC 6062 + WireGuard)，Linux <code>recvmmsg/sendmmsg</code> 批量转发，<code>300 Try Alternate</code> 线性扩容。</p>
+    </div>
+    <div class="feat">
+      <h4>2. 实时会议层 · <a href="https://yejinlei.github.io/QuickMeet/" target="_blank" style="color:#34d399;text-decoration:none;">QuickMeet ↗</a></h4>
+      <p>私有化 WebRTC SFU + 实时 MCU 混流 + WS/WSS 信令 + Jitsi 级 Web 会议室 + 本地 AI/机器视觉叠加。</p>
+    </div>
+    <div class="feat">
+      <h4>3. 流媒体分发层 · <a href="https://yejinlei.github.io/QuickMedia/" target="_blank" style="color:#a78bfa;text-decoration:none;">QuickMedia ↗</a></h4>
+      <p>多协议流媒体服务器 + <code>qmconsole</code> 管控台 + <code>qmwasm</code> 播放器，承接会议旁路直播与万人级低延迟分发。</p>
+    </div>
+    <div class="feat">
+      <h4>4. 一键部署编排 · <a href="deploy.html" style="color:#38bdf8;text-decoration:none;">QuickStack →</a></h4>
+      <p>仿 TiUP 两步一键安装，自动拉取 <code>quickrelay</code> / <code>quickmeet</code> / <code>quickmedia</code> + Prometheus/Grafana 可观测栈。</p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <h2>30 秒快速上手</h2>
+  <pre style="background:#020617;border:1px solid #1e293b;border-radius:12px;padding:16px;overflow:auto;font-size:13px;color:#38bdf8;line-height:1.6;"><code># 方式一：QuickStack 一键安装全栈（推荐，免版本号自动取最新版）
+curl -fsSL https://github.com/yejinlei/QuickRelay/releases/latest/download/install.sh | sh
+quickstack component install all
+quickstack cluster deploy -f deploy/topology.example.toml
+
+# 方式二：单机源码编译运行
+cargo run --release -p quickrelay-server -- --config deploy/docker/config.toml</code></pre>
 </section>
 
 <section class="section">

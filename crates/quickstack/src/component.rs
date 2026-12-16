@@ -52,6 +52,11 @@ fn known_component(name: &str) -> Option<&'static ComponentSpec> {
             dir_name: "quickmeet",
             repo: Some("yejinlei/QuickMeet"),
         }),
+        "quickmedia" => Some(&ComponentSpec {
+            bin: "quickmedia",
+            dir_name: "quickmedia",
+            repo: Some("yejinlei/QuickMedia"),
+        }),
         "prometheus" => Some(&ComponentSpec {
             bin: "prometheus",
             dir_name: "prometheus",
@@ -97,7 +102,7 @@ pub fn install(name: &str, version: &str, file: Option<&Path>, url: Option<&str>
     let spec = known_component(name)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "unknown component '{name}': expected quickrelay, quickmeet, prometheus, grafana, or all"
+                "unknown component '{name}': expected quickrelay, quickmeet, quickmedia, prometheus, grafana, or all"
             )
         })?;
 
