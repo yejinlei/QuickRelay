@@ -198,6 +198,9 @@ pub struct AllocShard {
     /// consumed by one N:N mesh participant. 0-bps bucket auto-created on first
     /// use when per-user limit is disabled (`max_bps_per_user_total == 0`).
     user_buckets: HashMap<String, TokenBucket>,
+    /// Incremental per-user cumulative relayed bytes (updated O(1) in `note_relayed`
+    /// and adjusted on allocation removal so `user_bytes_snapshot` never scans all allocations).
+    user_bytes: HashMap<String, u64>,
     expiry_heap: BinaryHeap<Reverse<ExpiryEntry>>,
 }
 
@@ -215,6 +218,7 @@ impl AllocShard {
             by_relay: HashMap::new(),
             user_counts: HashMap::new(),
             user_buckets: HashMap::new(),
+            user_bytes: HashMap::new(),
             expiry_heap: BinaryHeap::new(),
         })
     }
@@ -1110,26 +1114,26 @@ impl AllocShard {
     /// Accumulate `bytes` of relayed payload onto the allocation owned by
     /// `relay_addr`. Called on the send fast path; O(1).
     pub fn note_relayed(&mut self, relay_addr: SocketAddr, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         if let Some(&id) = self.by_relay.get(&relay_addr) {
             if let Some(alloc) = self.by_id.get_mut(&id) {
-                alloc.bytes_transferred = alloc
-                    .bytes_transferred
-                    .saturating_add(bytes as u64);
+                let delta = bytes as u64;
+                alloc.bytes_transferred = alloc.bytes_transferred.saturating_add(delta);
+                if let Some(total) = self.user_bytes.get_mut(&alloc.username) {
+                    *total = total.saturating_add(delta);
+                } else {
+                    self.user_bytes.insert(alloc.username.clone(), delta);
+                }
             }
         }
     }
 
-    /// Per-user cumulative relayed bytes, gathered in one pass. Called once
-    /// per control-plane tick so O(N) is fine. Returns empty when there are no
-    /// live allocations.
+    /// Per-user cumulative relayed bytes for active allocations.
+    /// O(active_users) clone from the incrementally maintained map (no O(N) scan over all allocations).
     pub fn user_bytes_snapshot(&self) -> HashMap<String, u64> {
-        let mut out = HashMap::new();
-        for alloc in self.by_id.values() {
-            if alloc.bytes_transferred > 0 {
-                *out.entry(alloc.username.clone()).or_insert(0) += alloc.bytes_transferred;
-            }
-        }
-        out
+        self.user_bytes.clone()
     }
 
     fn remove_allocation(&mut self, id: u64) -> Option<SocketAddr> {
@@ -1142,6 +1146,14 @@ impl AllocShard {
         }
         self.by_relay.remove(&alloc.relay_addr);
         self.port_pool.release(alloc.relay_addr.port());
+        if alloc.bytes_transferred > 0 {
+            if let Some(total) = self.user_bytes.get_mut(&alloc.username) {
+                *total = total.saturating_sub(alloc.bytes_transferred);
+                if *total == 0 {
+                    self.user_bytes.remove(&alloc.username);
+                }
+            }
+        }
         if let Some(cnt) = self.user_counts.get_mut(&alloc.username) {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
