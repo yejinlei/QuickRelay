@@ -26,6 +26,30 @@ pub struct QuickRelayConfig {
     pub rest: RestConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub webhook: WebhookConfig,
+}
+
+/// Optional asynchronous Webhook event bus configuration (inspired by QuickMedia).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Enable outbound HTTP POST webhook delivery on lifecycle / drain / quota events.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Target HTTP(S) callback URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Optional shared HMAC-SHA256 signing secret sent in `X-QuickRelay-Signature`.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// Request timeout in milliseconds (default 3000ms).
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_webhook_timeout_ms() -> u64 {
+    3000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +58,9 @@ pub struct ServerConfig {
     /// Unique instance identifier for multi-instance horizontal scaling & metrics.
     #[serde(default = "default_instance_id")]
     pub instance_id: String,
+    /// Deployment region label for region-affinity routing (e.g. "cn-beijing", "us-west").
+    #[serde(default = "default_region")]
+    pub region: String,
     /// Listening IP addresses (coturn: `listening-ip`).
     #[serde(default = "default_listening_ip")]
     pub listening_ip: Vec<IpAddr>,
@@ -55,6 +82,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             instance_id: default_instance_id(),
+            region: default_region(),
             listening_ip: default_listening_ip(),
             listening_port: default_listening_port(),
             num_workers: 0,
@@ -62,6 +90,10 @@ impl Default for ServerConfig {
             log_level: default_log_level(),
         }
     }
+}
+
+fn default_region() -> String {
+    "default".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

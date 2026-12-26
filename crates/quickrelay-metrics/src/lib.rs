@@ -580,7 +580,9 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
             .route("/api/v1/acl", get(get_acl).post(post_acl))
             .route("/api/v1/drain", post(post_drain))
             .route("/api/v1/credentials", post(post_credentials))
-            .route("/api/v1/perf/run", post(post_perf_run));
+            .route("/api/v1/perf/run", post(post_perf_run))
+            .route("/api/v1/status", get(get_status))
+            .route("/mcp", post(post_mcp));
     }
 
     router.with_state(state)
@@ -886,6 +888,100 @@ fn parse_cred_request(body: &str) -> Result<(String, u64), &'static str> {
         }
     }
     Ok((user, ttl))
+}
+
+async fn get_status(
+    State(st): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = st.check_rest_auth(&headers, "GET", "/api/v1/status", "", unix_now()) {
+        return (code, "auth failed\n".to_owned());
+    }
+    let active = st.metrics.active_allocations.load(Ordering::Relaxed);
+    let max = st.metrics.max_allocations.load(Ordering::Relaxed);
+    let draining = st.metrics.draining.load(Ordering::Relaxed);
+    let healthy = st.metrics.workers_healthy.load(Ordering::Relaxed);
+    let load_pct = if max > 0 { (active * 100) / max } else { 0 };
+    (
+        StatusCode::OK,
+        format!(
+            "{{\"instance_id\":\"{}\",\"healthy\":{},\"draining\":{},\"active_allocations\":{},\"max_allocations\":{},\"load_percent\":{}}}\n",
+            json_escape(&st.instance_id),
+            healthy,
+            draining,
+            active,
+            max,
+            load_pct
+        ),
+    )
+}
+
+/// Built-in lightweight MCP JSON-RPC endpoint (`POST /mcp`, inspired by QuickMedia `qm-mcp`).
+///
+/// Supports `tools/list` and `tools/call` for AI Agent operations:
+/// - `get_relay_status`
+/// - `trigger_drain`
+/// - `mint_ephemeral_cred`
+async fn post_mcp(
+    State(st): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    if let Err(code) = st.check_rest_auth(&headers, "POST", "/mcp", &body, unix_now()) {
+        return (code, "{\"error\":\"auth failed\"}\n".to_owned());
+    }
+    if body.contains("\"tools/list\"") {
+        return (
+            StatusCode::OK,
+            "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"get_relay_status\",\"description\":\"Query QuickRelay active allocations, capacity, and drain state\"},{\"name\":\"trigger_drain\",\"description\":\"Toggle graceful drain mode (300 Try Alternate)\"},{\"name\":\"mint_ephemeral_cred\",\"description\":\"Mint an ephemeral TURN credential\"}]}}\n".to_owned(),
+        );
+    }
+    if body.contains("\"get_relay_status\"") {
+        let active = st.metrics.active_allocations.load(Ordering::Relaxed);
+        let max = st.metrics.max_allocations.load(Ordering::Relaxed);
+        let draining = st.metrics.draining.load(Ordering::Relaxed);
+        return (
+            StatusCode::OK,
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"result\":{{\"instance_id\":\"{}\",\"active_allocations\":{},\"max_allocations\":{},\"draining\":{}}}}}\n",
+                json_escape(&st.instance_id),
+                active,
+                max,
+                draining
+            ),
+        );
+    }
+    if body.contains("\"trigger_drain\"") {
+        let enable = !body.contains("\"enable\":false") && !body.contains("\"enable\": false");
+        st.metrics.draining.store(enable, Ordering::Relaxed);
+        if let Some(hook) = st.drain_hook.read().unwrap().as_ref() {
+            hook(enable);
+        }
+        return (
+            StatusCode::OK,
+            format!("{{\"jsonrpc\":\"2.0\",\"result\":{{\"draining\":{enable}}}}}\n"),
+        );
+    }
+    if body.contains("\"mint_ephemeral_cred\"") {
+        let Some(secret) = st.rest_config.ephemeral_secret.as_deref() else {
+            return (StatusCode::NOT_IMPLEMENTED, "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"ephemeral_secret not configured\"}}\n".to_owned());
+        };
+        let expiry = unix_now().saturating_add(300);
+        let username = format!("{expiry}:mcp-agent");
+        let password = quickrelay_auth::ephemeral_password(&username, secret.as_bytes());
+        return (
+            StatusCode::OK,
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"result\":{{\"username\":\"{}\",\"password\":\"{}\",\"ttl\":300}}}}\n",
+                json_escape(&username),
+                json_escape(&password)
+            ),
+        );
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"unknown MCP method or tool\"}}\n".to_owned(),
+    )
 }
 
 fn unix_now() -> u64 {

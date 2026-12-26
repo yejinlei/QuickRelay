@@ -88,6 +88,8 @@ impl Node {
 #[serde(default)]
 pub struct QuickRelaySpec {
     pub instance_id: String,
+    #[serde(default = "default_region")]
+    pub region: String,
     pub listening_port: u16,
     pub relay_ip: String,
     pub relay_advertise_ip: Option<String>,
@@ -107,12 +109,19 @@ pub struct QuickRelaySpec {
     pub alternate_server: Option<String>,
     /// Allow TCP media relay.
     pub allow_tcp_relay: bool,
+    /// Optional Webhook callback URL for lifecycle / drain / quota events.
+    pub webhook_url: Option<String>,
+}
+
+fn default_region() -> String {
+    "default".into()
 }
 
 impl Default for QuickRelaySpec {
     fn default() -> Self {
         Self {
             instance_id: "quickrelay".into(),
+            region: default_region(),
             listening_port: 3478,
             relay_ip: "127.0.0.1".into(),
             relay_advertise_ip: None,
@@ -130,6 +139,7 @@ impl Default for QuickRelaySpec {
             max_allocations: 10_000,
             alternate_server: None,
             allow_tcp_relay: false,
+            webhook_url: None,
         }
     }
 }
