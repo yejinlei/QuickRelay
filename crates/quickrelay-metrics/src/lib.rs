@@ -954,7 +954,7 @@ async fn post_mcp(
     if body.contains("\"trigger_drain\"") {
         let enable = !body.contains("\"enable\":false") && !body.contains("\"enable\": false");
         st.metrics.draining.store(enable, Ordering::Relaxed);
-        if let Some(hook) = st.drain_hook.read().unwrap().as_ref() {
+        if let Some(hook) = st.drain_hook.lock().unwrap().as_ref() {
             hook(enable);
         }
         return (
